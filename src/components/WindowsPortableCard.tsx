@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { memo, useState } from 'react';
 import { Check, Download, Monitor, Power } from 'lucide-react';
 
 interface WindowsPortableCardProps {
@@ -11,7 +11,7 @@ interface WindowsPortableCardProps {
   onToggleLiveAutostart: (enabled: boolean) => Promise<void>;
 }
 
-export function WindowsPortableCard({
+export const WindowsPortableCard = memo(function WindowsPortableCard({
   isWindowsHost,
   autostartEnabled,
   autostartLoading,
@@ -96,7 +96,7 @@ export function WindowsPortableCard({
                 <p className="text-xs text-[#8f98a0] mt-0.5">
                   {autostartEnabled
                     ? 'Увімкнено · Програма стартує після входу в систему'
-                    : 'Вимкнено · Запуск лише вручну через Chronometer.vbs'}
+                    : 'Вимкнено · Запуск лише вручну через Chronometer.exe'}
                 </p>
               </div>
             </div>
@@ -158,7 +158,7 @@ export function WindowsPortableCard({
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pt-1">
             <p className="text-xs text-[#8f98a0] leading-relaxed">
               Після завантаження розпакуйте архів і запустіть{' '}
-              <span className="font-mono text-[#c7d5e0]">Chronometer.vbs</span>
+              <span className="font-mono text-[#c7d5e0]">Chronometer.exe</span>
             </p>
 
             <button
@@ -185,4 +185,4 @@ export function WindowsPortableCard({
       )}
     </section>
   );
-}
+});

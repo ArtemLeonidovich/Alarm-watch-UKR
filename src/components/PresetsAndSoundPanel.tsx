@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { memo, useRef, useState } from 'react';
 import { Bell, Music, Plus, Square, Trash2, Upload, Volume2, VolumeX } from 'lucide-react';
 import {
   CustomSoundMeta,
@@ -36,7 +36,7 @@ function formatFileSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} МБ`;
 }
 
-export function PresetsAndSoundPanel({
+export const PresetsAndSoundPanel = memo(function PresetsAndSoundPanel({
   presets,
   activeDurationSeconds,
   isTimerRunning,
@@ -448,4 +448,4 @@ export function PresetsAndSoundPanel({
       </section>
     </div>
   );
-}
+});

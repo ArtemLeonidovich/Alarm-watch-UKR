@@ -1,29 +1,74 @@
-import { useEffect, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 
 interface LiveClockCardProps {
   use24Hour: boolean;
   onToggle24Hour: () => void;
 }
 
-export function LiveClockCard({ use24Hour, onToggle24Hour }: LiveClockCardProps) {
-  const [now, setNow] = useState<Date>(() => new Date());
+const DATE_FORMATTER = new Intl.DateTimeFormat('uk-UA', {
+  weekday: 'long',
+  day: 'numeric',
+  month: 'long',
+  year: 'numeric',
+});
+
+const TIME_ZONE_NAME =
+  new Intl.DateTimeFormat('uk-UA', { timeZoneName: 'short' })
+    .formatToParts(new Date())
+    .find((part) => part.type === 'timeZoneName')?.value ?? 'Місцевий час';
+
+const DIAL_HOUR_TICKS = Array.from({ length: 12 }, (_, i) => {
+  const angle = (i * 30 * Math.PI) / 180;
+  const isQuarter = i % 3 === 0;
+  const r1 = isQuarter ? 44 : 47;
+  const r2 = 52;
+  return {
+    key: i,
+    x1: 60 + r1 * Math.sin(angle),
+    y1: 60 - r1 * Math.cos(angle),
+    x2: 60 + r2 * Math.sin(angle),
+    y2: 60 - r2 * Math.cos(angle),
+    isQuarter,
+  };
+});
+
+export const LiveClockCard = memo(function LiveClockCard({
+  use24Hour,
+  onToggle24Hour,
+}: LiveClockCardProps) {
+  const [epochSec, setEpochSec] = useState<number>(() =>
+    Math.floor(Date.now() / 1000)
+  );
+  const secondHandRef = useRef<SVGLineElement | null>(null);
 
   useEffect(() => {
     let rafId: number;
+    let lastSec = Math.floor(Date.now() / 1000);
+
     const tick = () => {
-      setNow(new Date());
+      const nowMs = Date.now();
+      const currentSec = Math.floor(nowMs / 1000);
+      if (currentSec !== lastSec) {
+        lastSec = currentSec;
+        setEpochSec(currentSec);
+      }
+      if (secondHandRef.current) {
+        const secWithMs = (nowMs % 60000) / 1000;
+        const angle = secWithMs * 6;
+        secondHandRef.current.setAttribute('transform', `rotate(${angle} 60 60)`);
+      }
       rafId = window.requestAnimationFrame(tick);
     };
+
     rafId = window.requestAnimationFrame(tick);
     return () => window.cancelAnimationFrame(rafId);
   }, []);
 
+  const now = new Date(epochSec * 1000);
   const hours24 = now.getHours();
   const minutes = now.getMinutes();
   const seconds = now.getSeconds();
-  const ms = now.getMilliseconds();
 
-  const secondAngle = (seconds + ms / 1000) * 6;
   const minuteAngle = (minutes + seconds / 60) * 6;
   const hourAngle = ((hours24 % 12) + minutes / 60) * 30;
 
@@ -35,20 +80,9 @@ export function LiveClockCard({ use24Hour, onToggle24Hour }: LiveClockCardProps)
     '0'
   )}:${String(seconds).padStart(2, '0')}`;
 
-  const dateFormatter = new Intl.DateTimeFormat('uk-UA', {
-    weekday: 'long',
-    day: 'numeric',
-    month: 'long',
-    year: 'numeric',
-  });
-  const formattedDateRaw = dateFormatter.format(now);
+  const formattedDateRaw = DATE_FORMATTER.format(now);
   const formattedDate =
     formattedDateRaw.charAt(0).toUpperCase() + formattedDateRaw.slice(1);
-
-  const timeZoneName =
-    Intl.DateTimeFormat('uk-UA', { timeZoneName: 'short' })
-      .formatToParts(now)
-      .find((part) => part.type === 'timeZoneName')?.value ?? 'Місцевий час';
 
   return (
     <section
@@ -98,24 +132,18 @@ export function LiveClockCard({ use24Hour, onToggle24Hour }: LiveClockCardProps)
               stroke="#2a475e"
               strokeWidth="2"
             />
-            {Array.from({ length: 12 }).map((_, i) => {
-              const angle = (i * 30 * Math.PI) / 180;
-              const isQuarter = i % 3 === 0;
-              const r1 = isQuarter ? 44 : 47;
-              const r2 = 52;
-              return (
-                <line
-                  key={i}
-                  x1={60 + r1 * Math.sin(angle)}
-                  y1={60 - r1 * Math.cos(angle)}
-                  x2={60 + r2 * Math.sin(angle)}
-                  y2={60 - r2 * Math.cos(angle)}
-                  stroke={isQuarter ? '#66c0f4' : '#3d546e'}
-                  strokeWidth={isQuarter ? 2 : 1.2}
-                  strokeLinecap="round"
-                />
-              );
-            })}
+            {DIAL_HOUR_TICKS.map((tick) => (
+              <line
+                key={tick.key}
+                x1={tick.x1}
+                y1={tick.y1}
+                x2={tick.x2}
+                y2={tick.y2}
+                stroke={tick.isQuarter ? '#66c0f4' : '#3d546e'}
+                strokeWidth={tick.isQuarter ? 2 : 1.2}
+                strokeLinecap="round"
+              />
+            ))}
             {/* Hour hand */}
             <line
               x1="60"
@@ -136,15 +164,17 @@ export function LiveClockCard({ use24Hour, onToggle24Hour }: LiveClockCardProps)
               strokeWidth="2.4"
               strokeLinecap="round"
             />
-            {/* Second hand */}
+            {/* Second hand (animated at 60fps without React re-render) */}
             <line
-              x1={60 - 9 * Math.sin((secondAngle * Math.PI) / 180)}
-              y1={60 + 9 * Math.cos((secondAngle * Math.PI) / 180)}
-              x2={60 + 45 * Math.sin((secondAngle * Math.PI) / 180)}
-              y2={60 - 45 * Math.cos((secondAngle * Math.PI) / 180)}
+              ref={secondHandRef}
+              x1="60"
+              y1="69"
+              x2="60"
+              y2="15"
               stroke="#66c0f4"
               strokeWidth="1.6"
               strokeLinecap="round"
+              transform={`rotate(${seconds * 6} 60 60)`}
             />
             <circle cx="60" cy="60" r="3.2" fill="#66c0f4" />
           </svg>
@@ -166,10 +196,10 @@ export function LiveClockCard({ use24Hour, onToggle24Hour }: LiveClockCardProps)
             {formattedDate}
           </p>
           <p className="mt-1 text-xs text-[#8f98a0]">
-            Часовий пояс · {timeZoneName}
+            Часовий пояс · {TIME_ZONE_NAME}
           </p>
         </div>
       </div>
     </section>
   );
-}
+});

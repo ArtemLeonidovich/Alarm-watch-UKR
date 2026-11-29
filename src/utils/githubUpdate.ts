@@ -2,6 +2,29 @@ export const LOCKED_GITHUB_REPO_URL =
   'https://github.com/ArtemLeonidovich/Alarm-watch-UKR';
 export const LOCKED_GITHUB_REPO_SLUG = 'ArtemLeonidovich/Alarm-watch-UKR';
 export const DEFAULT_GITHUB_BRANCH = 'main';
+export const DEFAULT_APP_VERSION = '1.1.0';
+
+export function normalizeAppVersion(rawVersion?: string | null): string {
+  if (!rawVersion) return DEFAULT_APP_VERSION;
+  const match = rawVersion.trim().match(/^(\d+)\.(\d+)\.(\d+)$/);
+  if (!match) return DEFAULT_APP_VERSION;
+  return `${Number(match[1])}.${Number(match[2])}.${Number(match[3])}`;
+}
+
+export function isVersionLower(a: string, b: string): boolean {
+  const pa = normalizeAppVersion(a).split('.').map(Number);
+  const pb = normalizeAppVersion(b).split('.').map(Number);
+  for (let i = 0; i < 3; i++) {
+    if (pa[i] !== pb[i]) return pa[i] < pb[i];
+  }
+  return false;
+}
+
+export function incrementAppVersion(rawVersion?: string | null): string {
+  const normalized = normalizeAppVersion(rawVersion);
+  const [major, minor, patch] = normalized.split('.').map(Number);
+  return `${major}.${minor}.${patch + 1}`;
+}
 
 export interface GitHubUpdateCheckResult {
   repo: string;

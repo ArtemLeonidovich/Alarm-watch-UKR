@@ -1,12 +1,15 @@
+import { memo } from 'react';
 import {
   Check,
   GitBranch,
-  Lock,
   RefreshCw,
   RotateCcw,
   SlidersHorizontal,
 } from 'lucide-react';
-import { GitHubUpdateCheckResult } from '../utils/githubUpdate';
+import {
+  GitHubUpdateCheckResult,
+  incrementAppVersion,
+} from '../utils/githubUpdate';
 
 interface InterfaceSettingsCardProps {
   uiScale: number;
@@ -14,9 +17,8 @@ interface InterfaceSettingsCardProps {
   onChangeScale: (scale: number) => void;
   onChangeTransparency: (transparency: number) => void;
   onResetAppearance: () => void;
-  // GitHub Update Props
-  githubRepo: string;
-  githubBranch: string;
+  // Update Props
+  appVersion: string;
   autoUpdateEnabled: boolean;
   installedSha: string;
   isCheckingUpdate: boolean;
@@ -25,7 +27,6 @@ interface InterfaceSettingsCardProps {
   updateStatusMessage: string | null;
   updateError: string | null;
   hasUpdateAvailable: boolean;
-  onChangeGithubBranch: (branch: string) => void;
   onToggleAutoUpdate: (enabled: boolean) => void;
   onCheckForUpdates: () => Promise<void>;
   onApplyUpdate: () => Promise<void>;
@@ -47,14 +48,13 @@ function formatCommitDate(iso: string): string {
   }).format(d);
 }
 
-export function InterfaceSettingsCard({
+export const InterfaceSettingsCard = memo(function InterfaceSettingsCard({
   uiScale,
   uiTransparency,
   onChangeScale,
   onChangeTransparency,
   onResetAppearance,
-  githubRepo,
-  githubBranch,
+  appVersion,
   autoUpdateEnabled,
   installedSha,
   isCheckingUpdate,
@@ -63,12 +63,12 @@ export function InterfaceSettingsCard({
   updateStatusMessage,
   updateError,
   hasUpdateAvailable,
-  onChangeGithubBranch,
   onToggleAutoUpdate,
   onCheckForUpdates,
   onApplyUpdate,
 }: InterfaceSettingsCardProps) {
   const isModified = uiScale !== 100 || uiTransparency !== 0;
+  const nextVersion = incrementAppVersion(appVersion);
 
   return (
     <section
@@ -186,7 +186,7 @@ export function InterfaceSettingsCard({
         </div>
       </div>
 
-      {/* GitHub Auto-Update & Update Program Section */}
+      {/* App Update & Auto-Update Section */}
       <div
         id="updates-section"
         className="mt-6 pt-5 border-t border-[#2a3f5a]/80 space-y-4"
@@ -195,69 +195,22 @@ export function InterfaceSettingsCard({
           <div className="flex items-center gap-2">
             <GitBranch className="w-4 h-4 text-[#66c0f4] shrink-0" />
             <h3 className="font-display text-sm font-semibold text-[#f3f4f6]">
-              Оновлення програми з GitHub
+              Оновлення програми
             </h3>
           </div>
           <span className="text-xs text-[#8f98a0] font-mono tabular-nums">
-            Версія 1.0.0{installedSha ? ` · ${installedSha.slice(0, 7)}` : ''}
+            Версія {appVersion}{installedSha ? ` · ${installedSha.slice(0, 7)}` : ''}
           </span>
-        </div>
-
-        <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
-          <div className="sm:col-span-8">
-            <label
-              htmlFor="github-repo-input"
-              className="flex items-center justify-between gap-2 text-xs text-[#8f98a0] mb-1.5"
-            >
-              <span>Репозиторій GitHub</span>
-              <span className="inline-flex items-center gap-1 text-[#66c0f4]">
-                <Lock className="w-3 h-3" />
-                <span>Зафіксовано</span>
-              </span>
-            </label>
-            <div className="relative">
-              <input
-                id="github-repo-input"
-                type="text"
-                value={githubRepo}
-                readOnly
-                disabled
-                aria-readonly="true"
-                title="Офіційний репозиторій зафіксовано"
-                className="w-full h-10 pl-3 pr-9 text-sm rounded bg-[#0a0f15] border border-[#233346] text-[#9fb2c7] cursor-not-allowed select-all focus:outline-none"
-              />
-              <Lock
-                aria-hidden="true"
-                className="w-3.5 h-3.5 text-[#5c6874] absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none"
-              />
-            </div>
-          </div>
-          <div className="sm:col-span-4">
-            <label
-              htmlFor="github-branch-input"
-              className="block text-xs text-[#8f98a0] mb-1.5"
-            >
-              Гілка
-            </label>
-            <input
-              id="github-branch-input"
-              type="text"
-              value={githubBranch}
-              onChange={(e) => onChangeGithubBranch(e.target.value)}
-              placeholder="main"
-              className="w-full h-10 px-3 text-sm font-mono rounded bg-[#0e141b] border border-[#2a3f5a] text-[#f3f4f6] placeholder:text-[#5c6874] focus:outline-none focus:border-[#66c0f4] transition-colors"
-            />
-          </div>
         </div>
 
         {/* Auto-update Checkbox */}
         <label className="flex items-center justify-between gap-3 rounded steam-well border border-[#233346] hover:border-[#35506d] px-4 py-3 cursor-pointer transition-colors">
           <div className="min-w-0">
             <p className="text-sm font-medium text-[#f3f4f6]">
-              Автоматичне оновлення з GitHub
+              Автоматичне оновлення
             </p>
             <p className="text-xs text-[#8f98a0] mt-0.5">
-              Автоматично оновлювати програму, якщо в репозиторії на GitHub з’являться нові зміни
+              Перевіряти оновлення при запуску програми й автоматично встановлювати нову версію
             </p>
           </div>
           <span
@@ -277,12 +230,14 @@ export function InterfaceSettingsCard({
           />
         </label>
 
-        {/* Update Status / Result */}
+        {/* Update Status / Result (repository URL hidden) */}
         {updateCheckResult && (
           <div className="rounded steam-well border border-[#233346] px-4 py-3 text-xs space-y-1">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="font-medium text-[#f3f4f6]">
-                {updateCheckResult.repo} · {updateCheckResult.branch}
+                {hasUpdateAvailable
+                  ? `Доступна версія ${nextVersion}`
+                  : `Актуальна версія ${appVersion}`}
                 {updateCheckResult.releaseTag
                   ? ` · ${updateCheckResult.releaseTag}`
                   : ''}
@@ -296,7 +251,7 @@ export function InterfaceSettingsCard({
             </div>
             {updateCheckResult.commitMessage && (
               <p className="text-[#8f98a0] truncate">
-                Останній коміт: {updateCheckResult.commitMessage}
+                Зміни: {updateCheckResult.commitMessage}
               </p>
             )}
           </div>
@@ -346,4 +301,4 @@ export function InterfaceSettingsCard({
       </div>
     </section>
   );
-}
+});

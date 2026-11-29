@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Volume2, VolumeX } from 'lucide-react';
 import { CountdownInstrument } from './components/CountdownInstrument';
 import { AssistantClientAction } from './components/GeminiVoiceAssistantBar';
@@ -7,6 +7,7 @@ import { LiveClockCard } from './components/LiveClockCard';
 import { PresetsAndSoundPanel } from './components/PresetsAndSoundPanel';
 import { WindowsPortableCard } from './components/WindowsPortableCard';
 import {
+  CountdownTimerItem,
   CustomSoundMeta,
   DEFAULT_QUICK_ADD_OPTIONS,
   DEFAULT_TIMER_PRESETS,
@@ -14,7 +15,6 @@ import {
   SoundPresetId,
   SoundSettings,
   TimerPreset,
-  TimerStatus,
   formatCompactDuration,
 } from './types/timer';
 import {
@@ -23,10 +23,13 @@ import {
   saveCustomAudio,
 } from './utils/customAudioStorage';
 import {
+  DEFAULT_APP_VERSION,
   DEFAULT_GITHUB_BRANCH,
   GitHubUpdateCheckResult,
   LOCKED_GITHUB_REPO_SLUG,
-  LOCKED_GITHUB_REPO_URL,
+  incrementAppVersion,
+  isVersionLower,
+  normalizeAppVersion,
 } from './utils/githubUpdate';
 import { soundEngine } from './utils/soundEngine';
 
@@ -35,11 +38,14 @@ const STORAGE_KEYS = {
   sound: 'chronometer_sound_v1',
   customPresets: 'chronometer_custom_presets_v1',
   quickAddOptions: 'chronometer_quick_add_v1',
+  timers: 'chronometer_timers_v1',
+  activeTimerId: 'chronometer_active_timer_id_v1',
   uiScale: 'chronometer_ui_scale_v1',
   uiTransparency: 'chronometer_ui_transparency_v1',
   githubBranch: 'chronometer_github_branch_v1',
   autoUpdate: 'chronometer_auto_update_v1',
   installedSha: 'chronometer_installed_sha_v1',
+  appVersion: 'chronometer_app_version_v1',
 };
 
 const DEFAULT_SOUND_SETTINGS: SoundSettings = {
@@ -82,7 +88,6 @@ export default function App() {
     return 0;
   });
 
-  const githubRepo = LOCKED_GITHUB_REPO_URL;
   const [githubBranch, setGithubBranch] = useState<string>(() => {
     try {
       return localStorage.getItem(STORAGE_KEYS.githubBranch) ?? DEFAULT_GITHUB_BRANCH;
@@ -104,12 +109,21 @@ export default function App() {
       return '';
     }
   });
+  const [appVersion, setAppVersion] = useState<string>(() => {
+    try {
+      const saved = normalizeAppVersion(localStorage.getItem(STORAGE_KEYS.appVersion));
+      return isVersionLower(saved, DEFAULT_APP_VERSION) ? DEFAULT_APP_VERSION : saved;
+    } catch {
+      return DEFAULT_APP_VERSION;
+    }
+  });
   const [isCheckingUpdate, setIsCheckingUpdate] = useState<boolean>(false);
   const [isUpdatingApp, setIsUpdatingApp] = useState<boolean>(false);
   const [updateCheckResult, setUpdateCheckResult] =
     useState<GitHubUpdateCheckResult | null>(null);
   const [updateStatusMessage, setUpdateStatusMessage] = useState<string | null>(null);
   const [updateError, setUpdateError] = useState<string | null>(null);
+  const startupUpdateCheckedRef = useRef<boolean>(false);
 
   const [use24Hour, setUse24Hour] = useState<boolean>(() => {
     try {
@@ -182,56 +196,296 @@ export default function App() {
     return Notification.permission;
   });
 
-  const [initialSeconds, setInitialSeconds] = useState<number>(300);
-  const [remainingMs, setRemainingMs] = useState<number>(300 * 1000);
-  const [status, setStatus] = useState<TimerStatus>('idle');
-  const [timerLabel, setTimerLabel] = useState<string>('');
+  const [timers, setTimers] = useState<CountdownTimerItem[]>(() => {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEYS.timers);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          const now = Date.now();
+          const restored: CountdownTimerItem[] = [];
+          for (const item of parsed) {
+            if (
+              item &&
+              typeof item.id === 'string' &&
+              typeof item.initialSeconds === 'number'
+            ) {
+              const safeInitial = Math.max(
+                0,
+                Math.min(99 * 3600 + 3599, Math.floor(item.initialSeconds))
+              );
+              const label = typeof item.label === 'string' ? item.label : '';
+              if (
+                item.status === 'running' &&
+                typeof item.endTimestamp === 'number' &&
+                item.endTimestamp > now
+              ) {
+                restored.push({
+                  id: item.id,
+                  label,
+                  initialSeconds: safeInitial,
+                  remainingMs: item.endTimestamp - now,
+                  status: 'running',
+                  endTimestamp: item.endTimestamp,
+                });
+              } else if (
+                item.status === 'paused' &&
+                typeof item.remainingMs === 'number' &&
+                item.remainingMs > 0
+              ) {
+                restored.push({
+                  id: item.id,
+                  label,
+                  initialSeconds: safeInitial,
+                  remainingMs: item.remainingMs,
+                  status: 'paused',
+                  endTimestamp: null,
+                });
+              } else {
+                restored.push({
+                  id: item.id,
+                  label,
+                  initialSeconds: safeInitial,
+                  remainingMs: safeInitial * 1000,
+                  status: 'idle',
+                  endTimestamp: null,
+                });
+              }
+            }
+          }
+          if (restored.length > 0) return restored;
+        }
+      }
+    } catch {
+      // Ignore storage read errors
+    }
+    return [
+      {
+        id: 'timer-1',
+        label: '',
+        initialSeconds: 300,
+        remainingMs: 300 * 1000,
+        status: 'idle',
+        endTimestamp: null,
+      },
+    ];
+  });
 
-  const endTimestampRef = useRef<number | null>(null);
+  const [activeTimerId, setActiveTimerId] = useState<string>(() => {
+    try {
+      return localStorage.getItem(STORAGE_KEYS.activeTimerId) ?? 'timer-1';
+    } catch {
+      return 'timer-1';
+    }
+  });
+  const [slideDirection, setSlideDirection] = useState<number>(1);
+
+  const activeTimer = useMemo(
+    () => timers.find((t) => t.id === activeTimerId) ?? timers[0],
+    [timers, activeTimerId]
+  );
+
+  const timersRef = useRef(timers);
+  timersRef.current = timers;
+  const activeTimerIdRef = useRef(activeTimer.id);
+  activeTimerIdRef.current = activeTimer.id;
   const soundSettingsRef = useRef(soundSettings);
   soundSettingsRef.current = soundSettings;
-  const timerLabelRef = useRef(timerLabel);
-  timerLabelRef.current = timerLabel;
 
-  // Detect if running inside the local Windows Portable Host & load server defaults
+  // Detect Windows Portable Host defaults & perform a single automatic update check ONLY on startup
   useEffect(() => {
     let active = true;
-    fetch('/api/windows/status')
-      .then((res) => (res.ok ? res.json() : null))
-      .then(
-        (
-          data: {
+
+    const initAndCheckOnStartup = async () => {
+      let effectiveIsWindowsHost = false;
+      let effectiveBranch = githubBranch.trim() || DEFAULT_GITHUB_BRANCH;
+      let effectiveAutoUpdate = autoUpdateEnabled;
+      let effectiveInstalledSha = installedSha;
+      let effectiveAppVersion = appVersion;
+
+      try {
+        const res = await fetch('/api/windows/status');
+        if (res.ok) {
+          const data = (await res.json()) as {
             isWindowsHost?: boolean;
             autostart?: boolean;
             repo?: string;
             branch?: string;
             autoUpdate?: boolean;
             installedSha?: string;
-          } | null
-        ) => {
-          if (!active || !data) return;
-          setIsWindowsHost(Boolean(data.isWindowsHost));
-          setAutostartEnabled(Boolean(data.autostart));
-          if (data.branch && !localStorage.getItem(STORAGE_KEYS.githubBranch)) {
-            setGithubBranch(data.branch);
-          }
-          if (
-            typeof data.autoUpdate === 'boolean' &&
-            localStorage.getItem(STORAGE_KEYS.autoUpdate) === null
-          ) {
-            setAutoUpdateEnabled(data.autoUpdate);
-          }
-          if (data.installedSha) {
-            setInstalledSha(data.installedSha);
+            appVersion?: string;
+          } | null;
+          if (active && data) {
+            effectiveIsWindowsHost = Boolean(data.isWindowsHost);
+            setIsWindowsHost(effectiveIsWindowsHost);
+            setAutostartEnabled(Boolean(data.autostart));
+
+            if (data.branch && !localStorage.getItem(STORAGE_KEYS.githubBranch)) {
+              effectiveBranch = data.branch;
+              setGithubBranch(data.branch);
+            }
+            if (
+              typeof data.autoUpdate === 'boolean' &&
+              localStorage.getItem(STORAGE_KEYS.autoUpdate) === null
+            ) {
+              effectiveAutoUpdate = data.autoUpdate;
+              setAutoUpdateEnabled(data.autoUpdate);
+            }
+            if (data.installedSha) {
+              effectiveInstalledSha = data.installedSha;
+              setInstalledSha(data.installedSha);
+            }
+            if (data.appVersion) {
+              const normalized = normalizeAppVersion(data.appVersion);
+              effectiveAppVersion = isVersionLower(normalized, DEFAULT_APP_VERSION)
+                ? DEFAULT_APP_VERSION
+                : normalized;
+              setAppVersion(effectiveAppVersion);
+            }
           }
         }
-      )
-      .catch(() => {
+      } catch {
         // Ignore if running in static mode
-      });
+      }
+
+      if (!active || startupUpdateCheckedRef.current) return;
+      startupUpdateCheckedRef.current = true;
+
+      try {
+        const params = new URLSearchParams({
+          repo: LOCKED_GITHUB_REPO_SLUG,
+          branch: effectiveBranch,
+        });
+        const checkResp = await fetch(`/api/update/check?${params.toString()}`);
+        if (!active || !checkResp.ok) return;
+        const checked = (await checkResp.json()) as GitHubUpdateCheckResult;
+        if (!active || !checked?.latestSha) return;
+
+        setUpdateCheckResult(checked);
+
+        if (!effectiveInstalledSha) {
+          setInstalledSha(checked.latestSha);
+          try {
+            localStorage.setItem(STORAGE_KEYS.installedSha, checked.latestSha);
+          } catch {
+            // Ignore
+          }
+          if (effectiveIsWindowsHost) {
+            void fetch('/api/windows/update-config', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                repo: LOCKED_GITHUB_REPO_SLUG,
+                branch: effectiveBranch,
+                autoUpdate: effectiveAutoUpdate,
+                installedSha: checked.latestSha,
+              }),
+            }).catch(() => {
+              // Ignore sync error
+            });
+          }
+          return;
+        }
+
+        if (checked.latestSha !== effectiveInstalledSha) {
+          const nextVersion = incrementAppVersion(effectiveAppVersion);
+          if (effectiveAutoUpdate) {
+            setIsUpdatingApp(true);
+            try {
+              if (effectiveIsWindowsHost) {
+                const updResp = await fetch('/api/windows/update', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    repo: LOCKED_GITHUB_REPO_SLUG,
+                    branch: effectiveBranch,
+                  }),
+                });
+                const updData = (await updResp.json()) as {
+                  updated?: boolean;
+                  installedSha?: string;
+                  shortSha?: string;
+                  appVersion?: string;
+                  error?: string;
+                };
+                if (!updResp.ok || !updData.updated) {
+                  throw new Error(
+                    updData.error || 'Не вдалося застосувати автоматичне оновлення.'
+                  );
+                }
+                const resolvedVersion = normalizeAppVersion(
+                  updData.appVersion ?? nextVersion
+                );
+                if (updData.installedSha) {
+                  setInstalledSha(updData.installedSha);
+                  try {
+                    localStorage.setItem(
+                      STORAGE_KEYS.installedSha,
+                      updData.installedSha
+                    );
+                  } catch {
+                    // Ignore
+                  }
+                }
+                setAppVersion(resolvedVersion);
+                try {
+                  localStorage.setItem(STORAGE_KEYS.appVersion, resolvedVersion);
+                } catch {
+                  // Ignore
+                }
+                setUpdateStatusMessage(
+                  `Оновлення до версії ${resolvedVersion} (${updData.shortSha ?? checked.shortSha}) встановлено. Перезавантаження...`
+                );
+                window.setTimeout(() => {
+                  window.location.reload();
+                }, 1200);
+              } else {
+                setInstalledSha(checked.latestSha);
+                setAppVersion(nextVersion);
+                try {
+                  localStorage.setItem(STORAGE_KEYS.installedSha, checked.latestSha);
+                  localStorage.setItem(STORAGE_KEYS.appVersion, nextVersion);
+                } catch {
+                  // Ignore
+                }
+                setUpdateStatusMessage(
+                  `Оновлено до версії ${nextVersion} (${checked.shortSha}). Перезавантаження...`
+                );
+                window.setTimeout(() => {
+                  window.location.reload();
+                }, 1000);
+              }
+            } catch (err) {
+              if (active) {
+                setUpdateError(
+                  err instanceof Error
+                    ? err.message
+                    : 'Помилка автоматичного оновлення.'
+                );
+              }
+            } finally {
+              if (active) {
+                setIsUpdatingApp(false);
+              }
+            }
+          } else {
+            setUpdateStatusMessage(
+              `Доступна нова версія ${nextVersion} (${checked.shortSha}).`
+            );
+          }
+        }
+      } catch {
+        // Ignore silent startup check failures (e.g. offline mode)
+      }
+    };
+
+    void initAndCheckOnStartup();
+
     return () => {
       active = false;
     };
+    // Intentionally runs strictly once on application launch; subsequent checks happen only via button click.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // Restore saved custom MP3 from IndexedDB on mount
@@ -332,10 +586,20 @@ export default function App() {
       localStorage.setItem(STORAGE_KEYS.githubBranch, githubBranch);
       localStorage.setItem(STORAGE_KEYS.autoUpdate, String(autoUpdateEnabled));
       localStorage.setItem(STORAGE_KEYS.installedSha, installedSha);
+      localStorage.setItem(STORAGE_KEYS.appVersion, appVersion);
     } catch {
       // Ignore
     }
-  }, [githubBranch, autoUpdateEnabled, installedSha]);
+  }, [githubBranch, autoUpdateEnabled, installedSha, appVersion]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEYS.timers, JSON.stringify(timers));
+      localStorage.setItem(STORAGE_KEYS.activeTimerId, activeTimer.id);
+    } catch {
+      // Ignore
+    }
+  }, [timers, activeTimer.id]);
 
   useEffect(() => {
     return () => {
@@ -349,10 +613,7 @@ export default function App() {
     setPreviewingPresetId(null);
   }, []);
 
-  const triggerCompletion = useCallback(() => {
-    endTimestampRef.current = null;
-    setRemainingMs(0);
-    setStatus('completed');
+  const fireCompletionAlert = useCallback((label: string) => {
     setPreviewingPresetId(null);
 
     const currentSound = soundSettingsRef.current;
@@ -369,154 +630,341 @@ export default function App() {
       'Notification' in window &&
       Notification.permission === 'granted'
     ) {
-      const label = timerLabelRef.current.trim();
-      new Notification(label ? `${label} — час вийшов!` : 'Таймер завершено!', {
-        body: 'Зворотній відлік досяг 00:00:00.',
-        silent: true,
-      });
+      const cleanLabel = label.trim();
+      new Notification(
+        cleanLabel ? `${cleanLabel} — час вийшов!` : 'Таймер завершено!',
+        {
+          body: 'Зворотній відлік досяг 00:00:00.',
+          silent: true,
+        }
+      );
     }
   }, []);
 
+  const hasRunningTimer = useMemo(
+    () => timers.some((t) => t.status === 'running'),
+    [timers]
+  );
+
   useEffect(() => {
-    if (status !== 'running') return;
+    if (!hasRunningTimer) return;
 
     const intervalId = window.setInterval(() => {
-      if (endTimestampRef.current === null) return;
-      const diff = endTimestampRef.current - Date.now();
-      if (diff <= 0) {
-        triggerCompletion();
-      } else {
-        setRemainingMs(diff);
+      const now = Date.now();
+      const snapshot = timersRef.current;
+      const newlyCompletedLabels: string[] = [];
+      let changed = false;
+
+      const nextTimers = snapshot.map((item) => {
+        if (item.status !== 'running' || item.endTimestamp === null) {
+          return item;
+        }
+        changed = true;
+        const diff = item.endTimestamp - now;
+        if (diff <= 0) {
+          newlyCompletedLabels.push(item.label);
+          return {
+            ...item,
+            remainingMs: 0,
+            status: 'completed' as const,
+            endTimestamp: null,
+          };
+        }
+        return {
+          ...item,
+          remainingMs: diff,
+        };
+      });
+
+      if (changed) {
+        setTimers(nextTimers);
+      }
+      for (const lbl of newlyCompletedLabels) {
+        fireCompletionAlert(lbl);
       }
     }, 50);
 
     return () => window.clearInterval(intervalId);
-  }, [status, triggerCompletion]);
+  }, [hasRunningTimer, fireCompletionAlert]);
 
   useEffect(() => {
-    const baseTitle = 'Хронометр — Годинник і таймер';
-    if (status === 'running') {
-      const secs = Math.ceil(remainingMs / 1000);
-      const labelPrefix = timerLabel.trim() ? `${timerLabel.trim()} · ` : '';
-      document.title = `${formatCompactDuration(secs)} · ${labelPrefix}Хронометр`;
-    } else if (status === 'paused') {
-      const secs = Math.ceil(remainingMs / 1000);
-      document.title = `Пауза ${formatCompactDuration(secs)} · Хронометр`;
-    } else if (status === 'completed') {
-      document.title = 'Час вийшов! · Хронометр';
-    } else {
-      document.title = baseTitle;
+    const anyCompleted = timers.find((t) => t.status === 'completed');
+    let nextTitle = 'Хронометр — Годинник і таймер';
+
+    if (anyCompleted) {
+      const clean = anyCompleted.label.trim();
+      nextTitle = clean
+        ? `Час вийшов! · ${clean} · Хронометр`
+        : 'Час вийшов! · Хронометр';
+    } else if (activeTimer.status === 'running') {
+      const secs = Math.ceil(activeTimer.remainingMs / 1000);
+      const labelPrefix = activeTimer.label.trim()
+        ? `${activeTimer.label.trim()} · `
+        : '';
+      nextTitle = `${formatCompactDuration(secs)} · ${labelPrefix}Хронометр`;
+    } else if (activeTimer.status === 'paused') {
+      const secs = Math.ceil(activeTimer.remainingMs / 1000);
+      nextTitle = `Пауза ${formatCompactDuration(secs)} · Хронометр`;
     }
-  }, [status, remainingMs, timerLabel]);
 
-  const handleSetDuration = (seconds: number) => {
-    const safeSeconds = Math.max(0, Math.min(99 * 3600 + 3599, seconds));
-    stopAllSound();
-    endTimestampRef.current = null;
-    setStatus('idle');
-    setInitialSeconds(safeSeconds);
-    setRemainingMs(safeSeconds * 1000);
-  };
+    if (document.title !== nextTitle) {
+      document.title = nextTitle;
+    }
+  }, [timers, activeTimer]);
 
-  const handleStart = () => {
-    if (initialSeconds <= 0) return;
+  const handleSelectTimer = useCallback((id: string, directionHint?: number) => {
+    const list = timersRef.current;
+    const currentIdx = Math.max(
+      0,
+      list.findIndex((t) => t.id === activeTimerIdRef.current)
+    );
+    const targetIdx = list.findIndex((t) => t.id === id);
+    if (targetIdx === -1 || id === activeTimerIdRef.current) return;
+
+    const dir =
+      typeof directionHint === 'number' && directionHint !== 0
+        ? directionHint
+        : targetIdx >= currentIdx
+        ? 1
+        : -1;
+    setSlideDirection(dir);
+    setActiveTimerId(id);
+  }, []);
+
+  const handleAddTimer = useCallback(() => {
+    const list = timersRef.current;
+    if (list.length >= 10) return;
+    const nextNumber = list.length + 1;
+    const newId = `timer-${Date.now()}`;
+    const newTimer: CountdownTimerItem = {
+      id: newId,
+      label: `Таймер ${nextNumber}`,
+      initialSeconds: 300,
+      remainingMs: 300 * 1000,
+      status: 'idle',
+      endTimestamp: null,
+    };
+    setSlideDirection(1);
+    setTimers((prev) => [...prev, newTimer]);
+    setActiveTimerId(newId);
+  }, []);
+
+  const handleDeleteTimer = useCallback(
+    (id: string) => {
+      const list = timersRef.current;
+      if (list.length <= 1) return;
+      const idx = list.findIndex((t) => t.id === id);
+      if (idx === -1) return;
+
+      const remainingList = list.filter((t) => t.id !== id);
+      const stillHasCompleted = remainingList.some((t) => t.status === 'completed');
+      if (!stillHasCompleted) {
+        stopAllSound();
+      }
+
+      if (id === activeTimerIdRef.current) {
+        const nextIdx = idx > 0 ? idx - 1 : 0;
+        setSlideDirection(idx > 0 ? -1 : 1);
+        setActiveTimerId(remainingList[nextIdx].id);
+      }
+      setTimers(remainingList);
+    },
+    [stopAllSound]
+  );
+
+  const updateActiveTimer = useCallback(
+    (updater: (current: CountdownTimerItem) => CountdownTimerItem) => {
+      const targetId = activeTimerIdRef.current;
+      setTimers((prev) =>
+        prev.map((item) => (item.id === targetId ? updater(item) : item))
+      );
+    },
+    []
+  );
+
+  const handleLabelChange = useCallback(
+    (label: string) => {
+      updateActiveTimer((t) => ({ ...t, label }));
+    },
+    [updateActiveTimer]
+  );
+
+  const handleSetDuration = useCallback(
+    (seconds: number) => {
+      const safeSeconds = Math.max(0, Math.min(99 * 3600 + 3599, seconds));
+      stopAllSound();
+      updateActiveTimer((t) => ({
+        ...t,
+        status: 'idle',
+        initialSeconds: safeSeconds,
+        remainingMs: safeSeconds * 1000,
+        endTimestamp: null,
+      }));
+    },
+    [stopAllSound, updateActiveTimer]
+  );
+
+  const handleStart = useCallback(() => {
+    const current = timersRef.current.find((t) => t.id === activeTimerIdRef.current);
+    if (!current || current.initialSeconds <= 0) return;
     soundEngine.unlock();
     stopAllSound();
-    const durationMs = initialSeconds * 1000;
-    endTimestampRef.current = Date.now() + durationMs;
-    setRemainingMs(durationMs);
-    setStatus('running');
-  };
+    const durationMs = current.initialSeconds * 1000;
+    const endTs = Date.now() + durationMs;
+    updateActiveTimer((t) => ({
+      ...t,
+      status: 'running',
+      remainingMs: durationMs,
+      endTimestamp: endTs,
+    }));
+  }, [stopAllSound, updateActiveTimer]);
 
-  const handlePause = () => {
-    if (status !== 'running' || endTimestampRef.current === null) return;
-    const left = Math.max(0, endTimestampRef.current - Date.now());
-    endTimestampRef.current = null;
-    setRemainingMs(left);
-    setStatus('paused');
-  };
+  const handlePause = useCallback(() => {
+    const now = Date.now();
+    updateActiveTimer((t) => {
+      if (t.status !== 'running' || t.endTimestamp === null) return t;
+      return {
+        ...t,
+        status: 'paused',
+        remainingMs: Math.max(0, t.endTimestamp - now),
+        endTimestamp: null,
+      };
+    });
+  }, [updateActiveTimer]);
 
-  const handleResume = () => {
-    if (status !== 'paused' || remainingMs <= 0) return;
+  const handleResume = useCallback(() => {
+    const current = timersRef.current.find((t) => t.id === activeTimerIdRef.current);
+    if (!current || current.status !== 'paused' || current.remainingMs <= 0) return;
     soundEngine.unlock();
     stopAllSound();
-    endTimestampRef.current = Date.now() + remainingMs;
-    setStatus('running');
-  };
+    const endTs = Date.now() + current.remainingMs;
+    updateActiveTimer((t) => ({
+      ...t,
+      status: 'running',
+      endTimestamp: endTs,
+    }));
+  }, [stopAllSound, updateActiveTimer]);
 
-  const handleReset = () => {
+  const handleReset = useCallback(() => {
     stopAllSound();
-    endTimestampRef.current = null;
-    if (status === 'idle') {
-      setInitialSeconds(0);
-      setRemainingMs(0);
-    } else {
-      setStatus('idle');
-      setRemainingMs(initialSeconds * 1000);
-    }
-  };
+    updateActiveTimer((t) => {
+      if (t.status === 'idle') {
+        return {
+          ...t,
+          initialSeconds: 0,
+          remainingMs: 0,
+          endTimestamp: null,
+        };
+      }
+      return {
+        ...t,
+        status: 'idle',
+        remainingMs: t.initialSeconds * 1000,
+        endTimestamp: null,
+      };
+    });
+  }, [stopAllSound, updateActiveTimer]);
 
-  const handleStopAlarm = () => {
+  const handleStopAlarm = useCallback(() => {
     stopAllSound();
-    endTimestampRef.current = null;
-    setStatus('idle');
-    setRemainingMs(initialSeconds * 1000);
-  };
+    updateActiveTimer((t) => ({
+      ...t,
+      status: 'idle',
+      remainingMs: t.initialSeconds * 1000,
+      endTimestamp: null,
+    }));
+  }, [stopAllSound, updateActiveTimer]);
 
-  const handleRestartAfterComplete = () => {
+  const handleRestartAfterComplete = useCallback(() => {
     stopAllSound();
-    if (initialSeconds <= 0) {
-      setStatus('idle');
+    const current = timersRef.current.find((t) => t.id === activeTimerIdRef.current);
+    if (!current || current.initialSeconds <= 0) {
+      updateActiveTimer((t) => ({ ...t, status: 'idle', endTimestamp: null }));
       return;
     }
     soundEngine.unlock();
-    const durationMs = initialSeconds * 1000;
-    endTimestampRef.current = Date.now() + durationMs;
-    setRemainingMs(durationMs);
-    setStatus('running');
-  };
+    const durationMs = current.initialSeconds * 1000;
+    const endTs = Date.now() + durationMs;
+    updateActiveTimer((t) => ({
+      ...t,
+      status: 'running',
+      remainingMs: durationMs,
+      endTimestamp: endTs,
+    }));
+  }, [stopAllSound, updateActiveTimer]);
 
-  const handleAdjustRemaining = (deltaSeconds: number) => {
-    const deltaMs = deltaSeconds * 1000;
-    if (status === 'running' && endTimestampRef.current !== null) {
-      endTimestampRef.current += deltaMs;
-      setRemainingMs(Math.max(0, endTimestampRef.current - Date.now()));
-    } else if (status === 'paused') {
-      setRemainingMs((prev) => Math.max(1000, prev + deltaMs));
-    } else if (status === 'completed') {
+  const handleAdjustRemaining = useCallback(
+    (deltaSeconds: number) => {
+      const deltaMs = deltaSeconds * 1000;
+      const now = Date.now();
+      const current = timersRef.current.find(
+        (t) => t.id === activeTimerIdRef.current
+      );
+      if (current?.status === 'completed') {
+        stopAllSound();
+        soundEngine.unlock();
+      }
+      updateActiveTimer((t) => {
+        if (t.status === 'running' && t.endTimestamp !== null) {
+          const nextEnd = t.endTimestamp + deltaMs;
+          return {
+            ...t,
+            endTimestamp: nextEnd,
+            remainingMs: Math.max(0, nextEnd - now),
+          };
+        }
+        if (t.status === 'paused') {
+          return {
+            ...t,
+            remainingMs: Math.max(1000, t.remainingMs + deltaMs),
+          };
+        }
+        if (t.status === 'completed') {
+          const nextMs = Math.max(1000, deltaMs);
+          return {
+            ...t,
+            status: 'running',
+            remainingMs: nextMs,
+            endTimestamp: now + nextMs,
+          };
+        }
+        return t;
+      });
+    },
+    [stopAllSound, updateActiveTimer]
+  );
+
+  const handleSelectPreset = useCallback(
+    (preset: TimerPreset) => {
       stopAllSound();
-      soundEngine.unlock();
-      const nextMs = Math.max(1000, deltaMs);
-      endTimestampRef.current = Date.now() + nextMs;
-      setRemainingMs(nextMs);
-      setStatus('running');
-    }
-  };
+      updateActiveTimer((t) => ({
+        ...t,
+        status: 'idle',
+        initialSeconds: preset.totalSeconds,
+        remainingMs: preset.totalSeconds * 1000,
+        endTimestamp: null,
+        label: preset.isCustom ? preset.label : t.label,
+      }));
+    },
+    [stopAllSound, updateActiveTimer]
+  );
 
-  const handleSelectPreset = (preset: TimerPreset) => {
-    stopAllSound();
-    endTimestampRef.current = null;
-    setStatus('idle');
-    setInitialSeconds(preset.totalSeconds);
-    setRemainingMs(preset.totalSeconds * 1000);
-    if (preset.isCustom) {
-      setTimerLabel(preset.label);
-    }
-  };
+  const handleAddCustomPreset = useCallback(
+    (label: string, totalSeconds: number) => {
+      const newPreset: TimerPreset = {
+        id: `custom-${Date.now()}`,
+        label,
+        totalSeconds,
+        isCustom: true,
+      };
+      setCustomPresets((prev) => [...prev, newPreset]);
+    },
+    []
+  );
 
-  const handleAddCustomPreset = (label: string, totalSeconds: number) => {
-    const newPreset: TimerPreset = {
-      id: `custom-${Date.now()}`,
-      label,
-      totalSeconds,
-      isCustom: true,
-    };
-    setCustomPresets((prev) => [...prev, newPreset]);
-  };
-
-  const handleDeleteCustomPreset = (id: string) => {
+  const handleDeleteCustomPreset = useCallback((id: string) => {
     setCustomPresets((prev) => prev.filter((p) => p.id !== id));
-  };
+  }, []);
 
   const handleAddQuickAddOption = (label: string, deltaSeconds: number) => {
     const newOption: QuickAddOption = {
@@ -547,48 +995,58 @@ export default function App() {
     setQuickAddOptions(DEFAULT_QUICK_ADD_OPTIONS);
   };
 
-  const handleUpdateSoundSettings = (next: Partial<SoundSettings>) => {
-    setSoundSettings((prev) => {
-      const updated = { ...prev, ...next };
-      soundEngine.setLiveVolume(updated.volume);
-      if (!updated.enabled || updated.volume <= 0) {
+  const handleUpdateSoundSettings = useCallback(
+    (next: Partial<SoundSettings>) => {
+      setSoundSettings((prev) => {
+        const updated = { ...prev, ...next };
+        soundEngine.setLiveVolume(updated.volume);
+        if (!updated.enabled || updated.volume <= 0) {
+          stopAllSound();
+        }
+        return updated;
+      });
+    },
+    [stopAllSound]
+  );
+
+  const handleToggleTestSound = useCallback(
+    (presetId: SoundPresetId) => {
+      if (previewingPresetId === presetId) {
         stopAllSound();
+        return;
       }
-      return updated;
-    });
-  };
+      soundEngine.unlock();
+      soundEngine.stop();
+      setPreviewingPresetId(presetId);
+      const volume =
+        soundSettingsRef.current.volume > 0 ? soundSettingsRef.current.volume : 0.7;
+      soundEngine.playOnce(presetId, volume, () => {
+        setPreviewingPresetId((current) => (current === presetId ? null : current));
+      });
+    },
+    [previewingPresetId, stopAllSound]
+  );
 
-  const handleToggleTestSound = (presetId: SoundPresetId) => {
-    if (previewingPresetId === presetId) {
+  const handleUploadCustomMp3 = useCallback(
+    async (file: File) => {
       stopAllSound();
-      return;
-    }
-    soundEngine.unlock();
-    soundEngine.stop();
-    setPreviewingPresetId(presetId);
-    const volume = soundSettings.volume > 0 ? soundSettings.volume : 0.7;
-    soundEngine.playOnce(presetId, volume, () => {
-      setPreviewingPresetId((current) => (current === presetId ? null : current));
-    });
-  };
+      await saveCustomAudio({
+        blob: file,
+        name: file.name,
+        size: file.size,
+      });
+      soundEngine.setCustomAudio(file);
+      setCustomSoundMeta({ name: file.name, size: file.size });
+      setSoundSettings((prev) => ({
+        ...prev,
+        presetId: 'custom',
+        enabled: true,
+      }));
+    },
+    [stopAllSound]
+  );
 
-  const handleUploadCustomMp3 = async (file: File) => {
-    stopAllSound();
-    await saveCustomAudio({
-      blob: file,
-      name: file.name,
-      size: file.size,
-    });
-    soundEngine.setCustomAudio(file);
-    setCustomSoundMeta({ name: file.name, size: file.size });
-    setSoundSettings((prev) => ({
-      ...prev,
-      presetId: 'custom',
-      enabled: true,
-    }));
-  };
-
-  const handleDeleteCustomMp3 = async () => {
+  const handleDeleteCustomMp3 = useCallback(async () => {
     stopAllSound();
     await deleteCustomAudio();
     soundEngine.setCustomAudio(null);
@@ -597,9 +1055,9 @@ export default function App() {
       ...prev,
       presetId: prev.presetId === 'custom' ? 'bell' : prev.presetId,
     }));
-  };
+  }, [stopAllSound]);
 
-  const handleToggleLiveAutostart = async (enabled: boolean) => {
+  const handleToggleLiveAutostart = useCallback(async (enabled: boolean) => {
     setAutostartLoading(true);
     try {
       const res = await fetch('/api/windows/autostart', {
@@ -614,7 +1072,7 @@ export default function App() {
     } finally {
       setAutostartLoading(false);
     }
-  };
+  }, []);
 
   const syncWindowsUpdateConfig = useCallback(
     async (nextBranch: string, nextAutoUpdate: boolean) => {
@@ -636,16 +1094,13 @@ export default function App() {
     [isWindowsHost]
   );
 
-  const handleChangeGithubBranch = (value: string) => {
-    setGithubBranch(value);
-    setUpdateError(null);
-    void syncWindowsUpdateConfig(value, autoUpdateEnabled);
-  };
-
-  const handleToggleAutoUpdate = (enabled: boolean) => {
-    setAutoUpdateEnabled(enabled);
-    void syncWindowsUpdateConfig(githubBranch, enabled);
-  };
+  const handleToggleAutoUpdate = useCallback(
+    (enabled: boolean) => {
+      setAutoUpdateEnabled(enabled);
+      void syncWindowsUpdateConfig(githubBranch, enabled);
+    },
+    [githubBranch, syncWindowsUpdateConfig]
+  );
 
   const runCheckForUpdates = useCallback(
     async (silent = false): Promise<GitHubUpdateCheckResult | null> => {
@@ -671,13 +1126,38 @@ export default function App() {
         }
         setUpdateCheckResult(data);
         if (!silent) {
-          if (installedSha && data.latestSha === installedSha) {
+          if (!installedSha) {
+            setInstalledSha(data.latestSha);
+            try {
+              localStorage.setItem(STORAGE_KEYS.installedSha, data.latestSha);
+            } catch {
+              // Ignore
+            }
+            if (isWindowsHost) {
+              void fetch('/api/windows/update-config', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  repo: LOCKED_GITHUB_REPO_SLUG,
+                  branch,
+                  autoUpdate: autoUpdateEnabled,
+                  installedSha: data.latestSha,
+                }),
+              }).catch(() => {
+                // Ignore
+              });
+            }
             setUpdateStatusMessage(
-              `У вас встановлена найновіша версія (${data.shortSha}).`
+              `У вас встановлена актуальна версія ${appVersion} (${data.shortSha}).`
+            );
+          } else if (data.latestSha === installedSha) {
+            setUpdateStatusMessage(
+              `У вас встановлена найновіша версія ${appVersion} (${data.shortSha}).`
             );
           } else {
+            const nextVersion = incrementAppVersion(appVersion);
             setUpdateStatusMessage(
-              `Знайдено версію ${data.shortSha} у репозиторії ${data.repo}.`
+              `Доступна нова версія ${nextVersion} (${data.shortSha}).`
             );
           }
         }
@@ -697,7 +1177,7 @@ export default function App() {
         }
       }
     },
-    [githubBranch, installedSha]
+    [appVersion, autoUpdateEnabled, githubBranch, installedSha, isWindowsHost]
   );
 
   const handleApplyUpdate = useCallback(async () => {
@@ -718,16 +1198,34 @@ export default function App() {
           updated?: boolean;
           installedSha?: string;
           shortSha?: string;
+          appVersion?: string;
           error?: string;
         };
         if (!resp.ok || !data.updated) {
           throw new Error(data.error || 'Не вдалося застосувати оновлення.');
         }
+        const resolvedVersion = normalizeAppVersion(
+          data.appVersion ??
+            (data.installedSha && data.installedSha !== installedSha
+              ? incrementAppVersion(appVersion)
+              : appVersion)
+        );
         if (data.installedSha) {
           setInstalledSha(data.installedSha);
+          try {
+            localStorage.setItem(STORAGE_KEYS.installedSha, data.installedSha);
+          } catch {
+            // Ignore
+          }
+        }
+        setAppVersion(resolvedVersion);
+        try {
+          localStorage.setItem(STORAGE_KEYS.appVersion, resolvedVersion);
+        } catch {
+          // Ignore
         }
         setUpdateStatusMessage(
-          `Оновлення до версії ${data.shortSha ?? ''} встановлено. Перезавантаження...`
+          `Оновлено до версії ${resolvedVersion} (${data.shortSha ?? ''}). Перезавантаження...`
         );
         window.setTimeout(() => {
           window.location.reload();
@@ -737,13 +1235,27 @@ export default function App() {
         if (!checked) {
           throw new Error('Не вдалося отримати інформацію про оновлення з GitHub.');
         }
-        setInstalledSha(checked.latestSha);
-        setUpdateStatusMessage(
-          `Синхронізовано з GitHub (${checked.shortSha}). Сторінку буде оновлено.`
-        );
-        window.setTimeout(() => {
-          window.location.reload();
-        }, 1000);
+        if (checked.latestSha && checked.latestSha !== installedSha) {
+          const nextVersion = incrementAppVersion(appVersion);
+          setInstalledSha(checked.latestSha);
+          setAppVersion(nextVersion);
+          try {
+            localStorage.setItem(STORAGE_KEYS.installedSha, checked.latestSha);
+            localStorage.setItem(STORAGE_KEYS.appVersion, nextVersion);
+          } catch {
+            // Ignore
+          }
+          setUpdateStatusMessage(
+            `Оновлено до версії ${nextVersion} (${checked.shortSha}). Сторінку буде оновлено.`
+          );
+          window.setTimeout(() => {
+            window.location.reload();
+          }, 1000);
+        } else {
+          setUpdateStatusMessage(
+            `У вас вже встановлена остання версія ${appVersion} (${checked.shortSha}).`
+          );
+        }
       }
     } catch (err) {
       setUpdateError(
@@ -752,40 +1264,15 @@ export default function App() {
     } finally {
       setIsUpdatingApp(false);
     }
-  }, [githubBranch, isWindowsHost, runCheckForUpdates]);
-
-  // Automatic background GitHub update watcher when checkbox is enabled
-  useEffect(() => {
-    if (!autoUpdateEnabled) return;
-
-    const checkAndAutoUpdate = async () => {
-      const checked = await runCheckForUpdates(true);
-      if (!checked) return;
-      if (!installedSha) {
-        setInstalledSha(checked.latestSha);
-        return;
-      }
-      if (checked.latestSha && checked.latestSha !== installedSha) {
-        await handleApplyUpdate();
-      }
-    };
-
-    const initialTimer = window.setTimeout(() => {
-      void checkAndAutoUpdate();
-    }, 3000);
-
-    const periodicTimer = window.setInterval(() => {
-      void checkAndAutoUpdate();
-    }, 10 * 60 * 1000);
-
-    return () => {
-      window.clearTimeout(initialTimer);
-      window.clearInterval(periodicTimer);
-    };
-  }, [autoUpdateEnabled, installedSha, runCheckForUpdates, handleApplyUpdate]);
+  }, [appVersion, githubBranch, installedSha, isWindowsHost, runCheckForUpdates]);
 
   const handleExecuteAssistantActions = (actions: AssistantClientAction[]) => {
     for (const action of actions) {
+      const current = timersRef.current.find(
+        (t) => t.id === activeTimerIdRef.current
+      );
+      if (!current) continue;
+
       switch (action.type) {
         case 'set_timer': {
           const h = Math.max(0, Math.min(99, Number(action.args.hours ?? 0)));
@@ -797,35 +1284,37 @@ export default function App() {
           const autoStart = Boolean(action.args.autoStart);
 
           stopAllSound();
-          if (label) {
-            setTimerLabel(label);
-          }
-          setInitialSeconds(totalSec);
           if (autoStart) {
             soundEngine.unlock();
-            const durationMs = totalSec * 1000;
-            endTimestampRef.current = Date.now() + durationMs;
-            setRemainingMs(durationMs);
-            setStatus('running');
-          } else {
-            endTimestampRef.current = null;
-            setRemainingMs(totalSec * 1000);
-            setStatus('idle');
           }
+          const durationMs = totalSec * 1000;
+          const endTs = autoStart ? Date.now() + durationMs : null;
+
+          updateActiveTimer((t) => ({
+            ...t,
+            label: label || t.label,
+            initialSeconds: totalSec,
+            remainingMs: durationMs,
+            status: autoStart ? 'running' : 'idle',
+            endTimestamp: endTs,
+          }));
           break;
         }
         case 'start_timer': {
-          if (status === 'paused' && remainingMs > 0) {
+          if (current.status === 'paused' && current.remainingMs > 0) {
             handleResume();
-          } else if (status === 'idle' && initialSeconds > 0) {
+          } else if (current.status === 'idle' && current.initialSeconds > 0) {
             handleStart();
-          } else if (status === 'completed' && initialSeconds > 0) {
+          } else if (
+            current.status === 'completed' &&
+            current.initialSeconds > 0
+          ) {
             handleRestartAfterComplete();
           }
           break;
         }
         case 'pause_timer': {
-          if (status === 'running') {
+          if (current.status === 'running') {
             handlePause();
           }
           break;
@@ -837,9 +1326,12 @@ export default function App() {
         case 'add_time': {
           const delta = Number(action.args.seconds ?? 0);
           if (!Number.isNaN(delta) && delta !== 0) {
-            if (status === 'idle') {
+            if (current.status === 'idle') {
               handleSetDuration(
-                Math.max(1, Math.min(99 * 3600 + 3599, initialSeconds + delta))
+                Math.max(
+                  1,
+                  Math.min(99 * 3600 + 3599, current.initialSeconds + delta)
+                )
               );
             } else {
               handleAdjustRemaining(delta);
@@ -848,7 +1340,7 @@ export default function App() {
           break;
         }
         case 'stop_alarm': {
-          if (status === 'completed') {
+          if (current.status === 'completed') {
             handleStopAlarm();
           } else {
             stopAllSound();
@@ -863,7 +1355,7 @@ export default function App() {
     }
   };
 
-  const handleRequestNotifications = async () => {
+  const handleRequestNotifications = useCallback(async () => {
     if (typeof window === 'undefined' || !('Notification' in window)) return;
     try {
       const result = await Notification.requestPermission();
@@ -871,7 +1363,20 @@ export default function App() {
     } catch {
       // Ignore permission rejection
     }
-  };
+  }, []);
+
+  const handleResetAppearance = useCallback(() => {
+    setUiScale(100);
+    setUiTransparency(0);
+  }, []);
+
+  const handleToggle24Hour = useCallback(() => {
+    setUse24Hour((prev) => !prev);
+  }, []);
+
+  const handleCheckForUpdatesClick = useCallback(async () => {
+    await runCheckForUpdates(false);
+  }, [runCheckForUpdates]);
 
   const handleNavClick = (sectionId: NavSection) => {
     setActiveNav(sectionId);
@@ -881,7 +1386,10 @@ export default function App() {
     }
   };
 
-  const allPresets = [...DEFAULT_TIMER_PRESETS, ...customPresets];
+  const allPresets = useMemo(
+    () => [...DEFAULT_TIMER_PRESETS, ...customPresets],
+    [customPresets]
+  );
 
   const navItems: { id: NavSection; label: string }[] = [
     { id: 'timer-section', label: 'Таймер' },
@@ -986,14 +1494,16 @@ export default function App() {
           {/* Primary Column: Countdown Timer + Interface Settings + Windows Portable App */}
           <div className="lg:col-span-7 flex flex-col gap-5">
             <CountdownInstrument
-              status={status}
-              initialSeconds={initialSeconds}
-              remainingMs={remainingMs}
-              timerLabel={timerLabel}
+              timers={timers}
+              activeTimerId={activeTimer.id}
+              slideDirection={slideDirection}
               use24Hour={use24Hour}
               soundEnabled={soundSettings.enabled && soundSettings.volume > 0}
               quickAddOptions={quickAddOptions}
-              onLabelChange={setTimerLabel}
+              onSelectTimer={handleSelectTimer}
+              onAddTimer={handleAddTimer}
+              onDeleteTimer={handleDeleteTimer}
+              onLabelChange={handleLabelChange}
               onSetDuration={handleSetDuration}
               onAdjustRemaining={handleAdjustRemaining}
               onStart={handleStart}
@@ -1013,12 +1523,8 @@ export default function App() {
               uiTransparency={uiTransparency}
               onChangeScale={setUiScale}
               onChangeTransparency={setUiTransparency}
-              onResetAppearance={() => {
-                setUiScale(100);
-                setUiTransparency(0);
-              }}
-              githubRepo={githubRepo}
-              githubBranch={githubBranch}
+              onResetAppearance={handleResetAppearance}
+              appVersion={appVersion}
               autoUpdateEnabled={autoUpdateEnabled}
               installedSha={installedSha}
               isCheckingUpdate={isCheckingUpdate}
@@ -1031,11 +1537,8 @@ export default function App() {
                   installedSha &&
                   updateCheckResult.latestSha !== installedSha
               )}
-              onChangeGithubBranch={handleChangeGithubBranch}
               onToggleAutoUpdate={handleToggleAutoUpdate}
-              onCheckForUpdates={async () => {
-                await runCheckForUpdates(false);
-              }}
+              onCheckForUpdates={handleCheckForUpdatesClick}
               onApplyUpdate={handleApplyUpdate}
             />
             <WindowsPortableCard
@@ -1053,12 +1556,14 @@ export default function App() {
           <div className="lg:col-span-5 flex flex-col gap-5">
             <LiveClockCard
               use24Hour={use24Hour}
-              onToggle24Hour={() => setUse24Hour((prev) => !prev)}
+              onToggle24Hour={handleToggle24Hour}
             />
             <PresetsAndSoundPanel
               presets={allPresets}
-              activeDurationSeconds={initialSeconds}
-              isTimerRunning={status === 'running' || status === 'paused'}
+              activeDurationSeconds={activeTimer.initialSeconds}
+              isTimerRunning={
+                activeTimer.status === 'running' || activeTimer.status === 'paused'
+              }
               soundSettings={soundSettings}
               customSoundMeta={customSoundMeta}
               previewingPresetId={previewingPresetId}

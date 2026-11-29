@@ -10,11 +10,10 @@ import {
   type TimerContextPayload,
 } from './src/server/geminiAssistant.ts';
 import { LOCKED_GITHUB_REPO_SLUG } from './src/utils/githubUpdate.ts';
+import { buildChronometerExe } from './src/windows/peLauncherBuilder.ts';
 import {
-  buildChronometerVbs,
   buildHostPs1,
   buildReadmeUa,
-  buildStartCmd,
 } from './src/windows/portableScripts.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -94,6 +93,7 @@ async function startServer() {
       branch: process.env.GITHUB_BRANCH ?? 'main',
       autoUpdate: false,
       installedSha: '',
+      appVersion: '1.1.0',
     });
   });
 
@@ -227,8 +227,7 @@ async function startServer() {
         zip.file(`Chronometer/app/dist/${normalized}`, fileData);
       }
 
-      zip.file('Chronometer/Chronometer.vbs', buildChronometerVbs());
-      zip.file('Chronometer/Start-Chronometer.cmd', buildStartCmd());
+      zip.file('Chronometer/Chronometer.exe', buildChronometerExe());
       zip.file(
         'Chronometer/app/host.ps1',
         buildHostPs1({

@@ -1,5 +1,14 @@
 export type TimerStatus = 'idle' | 'running' | 'paused' | 'completed';
 
+export interface CountdownTimerItem {
+  id: string;
+  label: string;
+  initialSeconds: number;
+  remainingMs: number;
+  status: TimerStatus;
+  endTimestamp: number | null;
+}
+
 export type SoundPresetId = 'bell' | 'digital' | 'marimba' | 'urgent' | 'custom';
 
 export interface CustomSoundMeta {

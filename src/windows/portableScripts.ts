@@ -1,26 +1,3 @@
-export function buildChronometerVbs(): string {
-  return [
-    'Set fso = CreateObject("Scripting.FileSystemObject")',
-    'Set shell = CreateObject("WScript.Shell")',
-    'baseDir = fso.GetParentFolderName(WScript.ScriptFullName)',
-    'psScript = fso.BuildPath(baseDir, "app\\host.ps1")',
-    'cmd = "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File """ & psScript & """"',
-    'shell.Run cmd, 0, False',
-    '',
-  ].join('\r\n');
-}
-
-export function buildStartCmd(): string {
-  return [
-    '@echo off',
-    'setlocal',
-    'set "BASE_DIR=%~dp0"',
-    'wscript.exe "%BASE_DIR%Chronometer.vbs"',
-    'endlocal',
-    '',
-  ].join('\r\n');
-}
-
 export interface WindowsHostDefaults {
   autostart: boolean;
   repo: string;
@@ -31,9 +8,6 @@ export interface WindowsHostDefaults {
 export function buildHostPs1(defaults: WindowsHostDefaults): string {
   const autostartLiteral = defaults.autostart ? '$true' : '$false';
   const autoUpdateLiteral = defaults.autoUpdate ? '$true' : '$false';
-  const safeRepo = (
-    defaults.repo?.trim() || 'ArtemLeonidovich/Alarm-watch-UKR'
-  ).replace(/'/g, "''");
   const safeBranch = (defaults.branch || 'main').replace(/'/g, "''");
 
   return `\uFEFF$ErrorActionPreference = "Stop"
@@ -44,7 +18,7 @@ $BaseUrl = "http://127.0.0.1:$Port/"
 $AppDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RootDir = Split-Path -Parent $AppDir
 $DistDir = Join-Path $AppDir "dist"
-$VbsPath = Join-Path $RootDir "Chronometer.vbs"
+$ExePath = Join-Path $RootDir "Chronometer.exe"
 $InitFlagPath = Join-Path $AppDir "initialized.flag"
 $UpdateConfigPath = Join-Path $AppDir "update-config.json"
 $RegPath = "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run"
@@ -63,12 +37,23 @@ function Normalize-GitHubRepo([string]$RawRepo) {
     return ""
 }
 
+function Step-AppVersion([string]$CurrentVersion) {
+    if ($CurrentVersion -match '^(\d+)\.(\d+)\.(\d+)$') {
+        $maj = [int]$Matches[1]
+        $min = [int]$Matches[2]
+        $pat = [int]$Matches[3] + 1
+        return "$maj.$min.$pat"
+    }
+    return "1.1.1"
+}
+
 function Get-UpdateConfig {
     $cfg = @{
         repo = 'ArtemLeonidovich/Alarm-watch-UKR'
         branch = '${safeBranch}'
         autoUpdate = ${autoUpdateLiteral}
         installedSha = ''
+        appVersion = '1.1.0'
     }
     if (Test-Path $UpdateConfigPath) {
         try {
@@ -76,6 +61,7 @@ function Get-UpdateConfig {
             if ($null -ne $raw.branch -and -not [string]::IsNullOrWhiteSpace($raw.branch)) { $cfg.branch = [string]$raw.branch }
             if ($null -ne $raw.autoUpdate) { $cfg.autoUpdate = [bool]$raw.autoUpdate }
             if ($null -ne $raw.installedSha) { $cfg.installedSha = [string]$raw.installedSha }
+            if ($null -ne $raw.appVersion -and ([string]$raw.appVersion) -match '^\d+\.\d+\.\d+$') { $cfg.appVersion = [string]$raw.appVersion }
         } catch {}
     }
     return $cfg
@@ -86,10 +72,18 @@ function Save-UpdateConfig($cfg) {
     Set-Content -Path $UpdateConfigPath -Value $json -Encoding UTF8
 }
 
+function Test-IsTempDirectory([string]$PathToCheck) {
+    if ([string]::IsNullOrWhiteSpace($PathToCheck)) { return $false }
+    return ($PathToCheck -match '(\\\\Temp\\\\|\\\\Tmp\\\\|\\\\_tc\\\\|\\\\Rar\\$|\\\\7z[Oo]|\\\\INetCache\\\\)')
+}
+
 function Get-AutostartEnabled {
     try {
         $prop = Get-ItemProperty -Path $RegPath -Name $RegName -ErrorAction SilentlyContinue
-        return ($null -ne $prop -and -not [string]::IsNullOrWhiteSpace($prop.$RegName))
+        if ($null -eq $prop -or [string]::IsNullOrWhiteSpace($prop.$RegName)) {
+            return $false
+        }
+        return $true
     } catch {
         return $false
     }
@@ -100,13 +94,42 @@ function Set-AutostartEnabled([bool]$Enable) {
         if (-not (Test-Path $RegPath)) {
             New-Item -Path $RegPath -Force | Out-Null
         }
-        $cmdValue = 'wscript.exe "' + $VbsPath + '"'
+        $targetExe = $ExePath
+        if (Test-IsTempDirectory $RootDir) {
+            # Mirror portable app into persistent LocalAppData folder so temp cleanup never breaks Windows startup
+            $persistentRoot = Join-Path $env:LocalAppData "ChronometerApp"
+            if (-not (Test-Path $persistentRoot)) {
+                New-Item -ItemType Directory -Path $persistentRoot -Force | Out-Null
+            }
+            Copy-Item -Path (Join-Path $RootDir "*") -Destination $persistentRoot -Recurse -Force
+            $targetExe = Join-Path $persistentRoot "Chronometer.exe"
+        }
+        $cmdValue = '"' + $targetExe + '"'
         Set-ItemProperty -Path $RegPath -Name $RegName -Value $cmdValue -Force
     } else {
         if (Test-Path $RegPath) {
             Remove-ItemProperty -Path $RegPath -Name $RegName -ErrorAction SilentlyContinue
         }
     }
+}
+
+# Repair broken, legacy (.vbs/.cmd), or temp-folder autostart entry automatically on launch
+if (Get-AutostartEnabled) {
+    try {
+        $regVal = [string](Get-ItemProperty -Path $RegPath -Name $RegName -ErrorAction SilentlyContinue).$RegName
+        $needsRepair = $false
+        if ($regVal -match '"([^"]+)"') {
+            $registeredPath = $Matches[1]
+            if (-not (Test-Path $registeredPath -PathType Leaf) -or (Test-IsTempDirectory $registeredPath) -or ($registeredPath -notmatch '\\.exe$')) {
+                $needsRepair = $true
+            }
+        } else {
+            $needsRepair = $true
+        }
+        if ($needsRepair -and -not (Test-IsTempDirectory $RootDir) -and (Test-Path $ExePath -PathType Leaf)) {
+            Set-AutostartEnabled $true
+        }
+    } catch {}
 }
 
 function Invoke-GitHubCheck([string]$RawRepo, [string]$Branch) {
@@ -197,14 +220,113 @@ function Download-FileWithWebClient([string]$Url, [string]$OutPath) {
     }
 }
 
+function Ensure-PortableNpm {
+    $existing = Get-Command "npm.cmd" -ErrorAction SilentlyContinue
+    if ($null -ne $existing -and -not [string]::IsNullOrWhiteSpace($existing.Source)) {
+        return $existing.Source
+    }
+
+    $localNodeNpm = Join-Path $AppDir "runtime\\node\\npm.cmd"
+    $progFilesX86 = [Environment]::GetFolderPath('ProgramFilesX86')
+    $knownPaths = @(
+        $localNodeNpm,
+        "$env:ProgramFiles\\nodejs\\npm.cmd",
+        $(if (-not [string]::IsNullOrWhiteSpace($progFilesX86)) { Join-Path $progFilesX86 "nodejs\\npm.cmd" } else { "" }),
+        "$env:LocalAppData\\Programs\\nodejs\\npm.cmd"
+    )
+    foreach ($candidate in $knownPaths) {
+        if (-not [string]::IsNullOrWhiteSpace($candidate) -and (Test-Path $candidate -PathType Leaf)) {
+            return $candidate
+        }
+    }
+
+    $arch = "win-x64"
+    if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") {
+        $arch = "win-arm64"
+    } elseif ($env:PROCESSOR_ARCHITECTURE -eq "x86" -and [string]::IsNullOrWhiteSpace($env:PROCESSOR_ARCHITEW6432)) {
+        $arch = "win-x86"
+    }
+
+    $nodeVersion = "v22.14.0"
+    $nodeFolderName = "node-$nodeVersion-$arch"
+    $nodeUrl = "https://nodejs.org/dist/$nodeVersion/$nodeFolderName.zip"
+
+    $runtimeDir = Join-Path $AppDir "runtime"
+    $nodeDir = Join-Path $runtimeDir "node"
+    $nodeZip = Join-Path $env:TEMP ("chronometer-node-" + [Guid]::NewGuid().ToString("N") + ".zip")
+    $nodeExtract = Join-Path $env:TEMP ("chronometer-node-extract-" + [Guid]::NewGuid().ToString("N"))
+
+    try {
+        if (-not (Test-Path $runtimeDir)) {
+            New-Item -ItemType Directory -Path $runtimeDir -Force | Out-Null
+        }
+        Download-FileWithWebClient $nodeUrl $nodeZip
+        Expand-Archive -Path $nodeZip -DestinationPath $nodeExtract -Force
+
+        $extractedInner = Join-Path $nodeExtract $nodeFolderName
+        if (-not (Test-Path $extractedInner)) {
+            $dirs = @(Get-ChildItem -Path $nodeExtract -Directory -ErrorAction SilentlyContinue)
+            if ($dirs.Count -gt 0) {
+                $extractedInner = $dirs[0].FullName
+            }
+        }
+        if (-not (Test-Path (Join-Path $extractedInner "npm.cmd"))) {
+            throw "Не вдалося підготувати портативний Node.js для збірки оновлення."
+        }
+        if (Test-Path $nodeDir) {
+            Remove-Item -Path $nodeDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        Move-Item -Path $extractedInner -Destination $nodeDir -Force
+        return (Join-Path $nodeDir "npm.cmd")
+    } finally {
+        if (Test-Path $nodeZip) { Remove-Item -Path $nodeZip -Force -ErrorAction SilentlyContinue }
+        if (Test-Path $nodeExtract) { Remove-Item -Path $nodeExtract -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+}
+
+function Invoke-NpmStep([string]$NpmCmdPath, [string]$Arguments, [string]$WorkingDir, [string]$LogPath) {
+    $nodeBinDir = Split-Path -Parent $NpmCmdPath
+    $prevPath = $env:PATH
+    $env:PATH = "$nodeBinDir;$prevPath"
+    try {
+        $quotedCmd = '"' + $NpmCmdPath + '" ' + $Arguments
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $env:ComSpec
+        $psi.Arguments = '/c "' + $quotedCmd + '"'
+        $psi.WorkingDirectory = $WorkingDir
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+
+        $proc = New-Object System.Diagnostics.Process
+        $proc.StartInfo = $psi
+        [void]$proc.Start()
+        $stdout = $proc.StandardOutput.ReadToEnd()
+        $stderr = $proc.StandardError.ReadToEnd()
+        $proc.WaitForExit()
+
+        if ($proc.ExitCode -ne 0) {
+            $combined = ($stdout + [Environment]::NewLine + $stderr).Trim()
+            if (-not [string]::IsNullOrWhiteSpace($LogPath)) {
+                Set-Content -Path $LogPath -Value $combined -Encoding UTF8 -ErrorAction SilentlyContinue
+            }
+            $tail = $combined
+            if ($tail.Length -gt 280) {
+                $tail = $tail.Substring($tail.Length - 280)
+            }
+            throw "Помилка збірки оновлення (код $($proc.ExitCode)): $tail"
+        }
+    } finally {
+        $env:PATH = $prevPath
+    }
+}
+
 function Apply-GitHubUpdate([string]$RawRepo, [string]$Branch) {
     $check = Invoke-GitHubCheck $RawRepo $Branch
     $Repo = $check.repo
     $Branch = $check.branch
-    $downloadUrl = $check.assetDownloadUrl
-    if ([string]::IsNullOrWhiteSpace($downloadUrl)) {
-        $downloadUrl = "https://github.com/$Repo/archive/refs/heads/$Branch.zip"
-    }
+    $downloadUrl = "https://github.com/$Repo/archive/refs/heads/$Branch.zip"
 
     $tempZip = Join-Path $env:TEMP ("chronometer-update-" + [Guid]::NewGuid().ToString("N") + ".zip")
     $tempExtract = Join-Path $env:TEMP ("chronometer-extract-" + [Guid]::NewGuid().ToString("N"))
@@ -232,33 +354,50 @@ function Apply-GitHubUpdate([string]$RawRepo, [string]$Branch) {
             }
         }
 
-        # If only source code exists on GitHub, try building locally if Node.js/npm is installed
+        # Build directly from repository source code (auto-bootstrapping portable Node.js if needed)
         if ($null -eq $sourceDist) {
             $pkgFiles = @(Get-ChildItem -Path $tempExtract -Filter "package.json" -Recurse -ErrorAction SilentlyContinue)
-            if ($pkgFiles.Count -gt 0) {
-                $projectRoot = $pkgFiles[0].DirectoryName
-                $npmCmd = Get-Command "npm.cmd" -ErrorAction SilentlyContinue
-                if ($null -ne $npmCmd) {
-                    Push-Location $projectRoot
-                    try {
-                        & npm.cmd install --no-audit --no-fund | Out-Null
-                        & npm.cmd run build | Out-Null
-                        $builtDist = Join-Path $projectRoot "dist"
-                        if (Test-Path (Join-Path $builtDist "index.html")) {
-                            $sourceDist = $builtDist
-                        }
-                    } finally {
-                        Pop-Location
-                    }
+            if ($pkgFiles.Count -eq 0) {
+                return @{
+                    updated = $false
+                    error   = "У репозиторії $Repo (гілка $Branch) не знайдено файлів програми."
                 }
             }
-        }
 
-        if ($null -eq $sourceDist) {
-            return @{
-                updated = $false
-                error   = "У репозиторії знайдено лише вихідний код без зібраної папки dist/ та без .zip-релізу. Опублікуйте Chronometer-Windows-Portable.zip у GitHub Releases або встановіть Node.js."
+            $projectRoot = $pkgFiles[0].DirectoryName
+            $npmPath = Ensure-PortableNpm
+            $buildCacheDir = Join-Path $AppDir "build-cache"
+            $buildLogPath = Join-Path $AppDir "last-build.log"
+
+            if (-not (Test-Path $buildCacheDir)) {
+                New-Item -ItemType Directory -Path $buildCacheDir -Force | Out-Null
             }
+
+            # Clean stale source/build artifacts while keeping cached node_modules
+            foreach ($cleanSub in @("src", "dist", "public")) {
+                $subPath = Join-Path $buildCacheDir $cleanSub
+                if (Test-Path $subPath) {
+                    Remove-Item -Path $subPath -Recurse -Force -ErrorAction SilentlyContinue
+                }
+            }
+
+            $repoItems = @(Get-ChildItem -Path $projectRoot -Force)
+            foreach ($item in $repoItems) {
+                if ($item.Name -eq "node_modules" -or $item.Name -eq ".git") { continue }
+                Copy-Item -Path $item.FullName -Destination (Join-Path $buildCacheDir $item.Name) -Recurse -Force
+            }
+
+            Invoke-NpmStep $npmPath "install --legacy-peer-deps --no-audit --no-fund" $buildCacheDir $buildLogPath
+            Invoke-NpmStep $npmPath "run build" $buildCacheDir $buildLogPath
+
+            $builtDist = Join-Path $buildCacheDir "dist"
+            if (-not (Test-Path (Join-Path $builtDist "index.html"))) {
+                return @{
+                    updated = $false
+                    error   = "Збірка завершилася без папки dist/index.html."
+                }
+            }
+            $sourceDist = $builtDist
         }
 
         $backupDir = Join-Path $AppDir "dist.bak"
@@ -271,15 +410,23 @@ function Apply-GitHubUpdate([string]$RawRepo, [string]$Branch) {
         if (Test-Path $backupDir) { Remove-Item -Path $backupDir -Recurse -Force }
 
         $cfg = Get-UpdateConfig
+        $prevSha = [string]$cfg.installedSha
+        $nextVersion = [string]$cfg.appVersion
+        if ([string]::IsNullOrWhiteSpace($nextVersion)) { $nextVersion = "1.1.0" }
+        if ($prevSha -ne $check.latestSha) {
+            $nextVersion = Step-AppVersion $nextVersion
+        }
         $cfg.repo = $Repo
         $cfg.branch = $Branch
         $cfg.installedSha = $check.latestSha
+        $cfg.appVersion = $nextVersion
         Save-UpdateConfig $cfg
 
         return @{
             updated      = $true
             installedSha = $check.latestSha
             shortSha     = $check.shortSha
+            appVersion   = $nextVersion
             releaseTag   = $check.releaseTag
         }
     } finally {
@@ -397,6 +544,7 @@ try {
                         branch        = $cfg.branch
                         autoUpdate    = $cfg.autoUpdate
                         installedSha  = $cfg.installedSha
+                        appVersion    = $cfg.appVersion
                     }
                 }
                 elseif ($rawPath -eq "/api/windows/autostart" -and $request.HttpMethod -eq "POST") {
@@ -419,6 +567,9 @@ try {
                     $cfg.repo = 'ArtemLeonidovich/Alarm-watch-UKR'
                     if ($null -ne $payload.branch -and -not [string]::IsNullOrWhiteSpace($payload.branch)) { $cfg.branch = [string]$payload.branch }
                     if ($null -ne $payload.autoUpdate) { $cfg.autoUpdate = [bool]$payload.autoUpdate }
+                    if ($null -ne $payload.installedSha -and -not [string]::IsNullOrWhiteSpace($payload.installedSha) -and [string]::IsNullOrWhiteSpace($cfg.installedSha)) {
+                        $cfg.installedSha = [string]$payload.installedSha
+                    }
                     Save-UpdateConfig $cfg
                     Send-JsonResponse $response 200 $cfg
                 }
@@ -510,7 +661,7 @@ export function buildReadmeUa(): string {
 
 ЯК ЗАПУСТИТИ:
 1. Розпакуйте цей ZIP-архів у будь-яку зручну папку (наприклад, на Робочий стіл або флешку).
-2. Двічі натисніть файл Chronometer.vbs (або Start-Chronometer.cmd).
+2. Двічі натисніть файл Chronometer.exe.
 3. Програма відкриється в окремому вікні без інсталяції та інтернету.
 
 АВТОЗАПУСК ІЗ WINDOWS:
@@ -519,6 +670,6 @@ export function buildReadmeUa(): string {
 
 ОНОВЛЕННЯ З GITHUB:
 - Офіційний репозиторій оновлень зафіксовано: https://github.com/ArtemLeonidovich/Alarm-watch-UKR (гілка за замовчуванням: main).
-- Програма підтримує оновлення як із готового .zip-архіву в GitHub Releases, так і зібраної папки dist/ у репозиторії (або автоматичну збірку з вихідного коду, якщо встановлено Node.js).
+- Програма завантажує та оновлює версію напряму з репозиторію GitHub без потреби в окремих ZIP-релізах (за потреби портативний Node.js завантажується автоматично в папку app\\runtime\\node).
 `;
 }
