@@ -1,0 +1,596 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { Volume2, VolumeX } from 'lucide-react';
+import { CountdownInstrument } from './components/CountdownInstrument';
+import { LiveClockCard } from './components/LiveClockCard';
+import { PresetsAndSoundPanel } from './components/PresetsAndSoundPanel';
+import { WindowsPortableCard } from './components/WindowsPortableCard';
+import {
+  CustomSoundMeta,
+  DEFAULT_TIMER_PRESETS,
+  SoundPresetId,
+  SoundSettings,
+  TimerPreset,
+  TimerStatus,
+  formatCompactDuration,
+} from './types/timer';
+import {
+  deleteCustomAudio,
+  loadCustomAudio,
+  saveCustomAudio,
+} from './utils/customAudioStorage';
+import { soundEngine } from './utils/soundEngine';
+
+const STORAGE_KEYS = {
+  use24Hour: 'chronometer_24h_v1',
+  sound: 'chronometer_sound_v1',
+  customPresets: 'chronometer_custom_presets_v1',
+};
+
+const DEFAULT_SOUND_SETTINGS: SoundSettings = {
+  enabled: true,
+  presetId: 'bell',
+  volume: 0.75,
+  loopUntilStopped: true,
+};
+
+type NavSection =
+  | 'timer-section'
+  | 'clock-section'
+  | 'presets-section'
+  | 'sound-section'
+  | 'windows-section';
+
+export default function App() {
+  const [activeNav, setActiveNav] = useState<NavSection>('timer-section');
+  const [isWindowsHost, setIsWindowsHost] = useState<boolean>(false);
+  const [autostartEnabled, setAutostartEnabled] = useState<boolean>(false);
+  const [autostartLoading, setAutostartLoading] = useState<boolean>(false);
+
+  const [use24Hour, setUse24Hour] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem(STORAGE_KEYS.use24Hour);
+      return saved === null ? true : saved === 'true';
+    } catch {
+      return true;
+    }
+  });
+
+  const [soundSettings, setSoundSettings] = useState<SoundSettings>(() => {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEYS.sound);
+      if (raw) {
+        return { ...DEFAULT_SOUND_SETTINGS, ...JSON.parse(raw) };
+      }
+    } catch {
+      // Ignore storage read errors
+    }
+    return DEFAULT_SOUND_SETTINGS;
+  });
+
+  const [customSoundMeta, setCustomSoundMeta] = useState<CustomSoundMeta | null>(null);
+  const [previewingPresetId, setPreviewingPresetId] = useState<SoundPresetId | null>(null);
+
+  const [customPresets, setCustomPresets] = useState<TimerPreset[]>(() => {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEYS.customPresets);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return parsed;
+      }
+    } catch {
+      // Ignore storage read errors
+    }
+    return [];
+  });
+
+  const [notificationPermission, setNotificationPermission] = useState<
+    NotificationPermission | 'unsupported'
+  >(() => {
+    if (typeof window === 'undefined' || !('Notification' in window)) {
+      return 'unsupported';
+    }
+    return Notification.permission;
+  });
+
+  const [initialSeconds, setInitialSeconds] = useState<number>(300);
+  const [remainingMs, setRemainingMs] = useState<number>(300 * 1000);
+  const [status, setStatus] = useState<TimerStatus>('idle');
+  const [timerLabel, setTimerLabel] = useState<string>('');
+
+  const endTimestampRef = useRef<number | null>(null);
+  const soundSettingsRef = useRef(soundSettings);
+  soundSettingsRef.current = soundSettings;
+  const timerLabelRef = useRef(timerLabel);
+  timerLabelRef.current = timerLabel;
+
+  // Detect if running inside the local Windows Portable Host
+  useEffect(() => {
+    let active = true;
+    fetch('/api/windows/status')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { isWindowsHost?: boolean; autostart?: boolean } | null) => {
+        if (!active || !data) return;
+        setIsWindowsHost(Boolean(data.isWindowsHost));
+        setAutostartEnabled(Boolean(data.autostart));
+      })
+      .catch(() => {
+        // Ignore if running in static mode
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Restore saved custom MP3 from IndexedDB on mount
+  useEffect(() => {
+    let mounted = true;
+    void loadCustomAudio()
+      .then((stored) => {
+        if (!mounted) return;
+        if (stored) {
+          soundEngine.setCustomAudio(stored.blob);
+          setCustomSoundMeta({ name: stored.name, size: stored.size });
+        } else {
+          setSoundSettings((prev) =>
+            prev.presetId === 'custom' ? { ...prev, presetId: 'bell' } : prev
+          );
+        }
+      })
+      .catch(() => {
+        // Ignore IndexedDB unavailability
+      });
+    return () => {
+      mounted = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEYS.use24Hour, String(use24Hour));
+    } catch {
+      // Ignore
+    }
+  }, [use24Hour]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEYS.sound, JSON.stringify(soundSettings));
+    } catch {
+      // Ignore
+    }
+  }, [soundSettings]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        STORAGE_KEYS.customPresets,
+        JSON.stringify(customPresets)
+      );
+    } catch {
+      // Ignore
+    }
+  }, [customPresets]);
+
+  useEffect(() => {
+    return () => {
+      soundEngine.stop();
+      soundEngine.setCustomAudio(null);
+    };
+  }, []);
+
+  const stopAllSound = useCallback(() => {
+    soundEngine.stop();
+    setPreviewingPresetId(null);
+  }, []);
+
+  const triggerCompletion = useCallback(() => {
+    endTimestampRef.current = null;
+    setRemainingMs(0);
+    setStatus('completed');
+    setPreviewingPresetId(null);
+
+    const currentSound = soundSettingsRef.current;
+    if (currentSound.enabled && currentSound.volume > 0) {
+      soundEngine.startAlarm(
+        currentSound.presetId,
+        currentSound.volume,
+        currentSound.loopUntilStopped
+      );
+    }
+
+    if (
+      typeof window !== 'undefined' &&
+      'Notification' in window &&
+      Notification.permission === 'granted'
+    ) {
+      const label = timerLabelRef.current.trim();
+      new Notification(label ? `${label} — час вийшов!` : 'Таймер завершено!', {
+        body: 'Зворотній відлік досяг 00:00:00.',
+        silent: true,
+      });
+    }
+  }, []);
+
+  useEffect(() => {
+    if (status !== 'running') return;
+
+    const intervalId = window.setInterval(() => {
+      if (endTimestampRef.current === null) return;
+      const diff = endTimestampRef.current - Date.now();
+      if (diff <= 0) {
+        triggerCompletion();
+      } else {
+        setRemainingMs(diff);
+      }
+    }, 50);
+
+    return () => window.clearInterval(intervalId);
+  }, [status, triggerCompletion]);
+
+  useEffect(() => {
+    const baseTitle = 'Хронометр — Годинник і таймер';
+    if (status === 'running') {
+      const secs = Math.ceil(remainingMs / 1000);
+      const labelPrefix = timerLabel.trim() ? `${timerLabel.trim()} · ` : '';
+      document.title = `${formatCompactDuration(secs)} · ${labelPrefix}Хронометр`;
+    } else if (status === 'paused') {
+      const secs = Math.ceil(remainingMs / 1000);
+      document.title = `Пауза ${formatCompactDuration(secs)} · Хронометр`;
+    } else if (status === 'completed') {
+      document.title = 'Час вийшов! · Хронометр';
+    } else {
+      document.title = baseTitle;
+    }
+  }, [status, remainingMs, timerLabel]);
+
+  const handleSetDuration = (seconds: number) => {
+    const safeSeconds = Math.max(0, Math.min(99 * 3600 + 3599, seconds));
+    stopAllSound();
+    endTimestampRef.current = null;
+    setStatus('idle');
+    setInitialSeconds(safeSeconds);
+    setRemainingMs(safeSeconds * 1000);
+  };
+
+  const handleStart = () => {
+    if (initialSeconds <= 0) return;
+    soundEngine.unlock();
+    stopAllSound();
+    const durationMs = initialSeconds * 1000;
+    endTimestampRef.current = Date.now() + durationMs;
+    setRemainingMs(durationMs);
+    setStatus('running');
+  };
+
+  const handlePause = () => {
+    if (status !== 'running' || endTimestampRef.current === null) return;
+    const left = Math.max(0, endTimestampRef.current - Date.now());
+    endTimestampRef.current = null;
+    setRemainingMs(left);
+    setStatus('paused');
+  };
+
+  const handleResume = () => {
+    if (status !== 'paused' || remainingMs <= 0) return;
+    soundEngine.unlock();
+    stopAllSound();
+    endTimestampRef.current = Date.now() + remainingMs;
+    setStatus('running');
+  };
+
+  const handleReset = () => {
+    stopAllSound();
+    endTimestampRef.current = null;
+    if (status === 'idle') {
+      setInitialSeconds(0);
+      setRemainingMs(0);
+    } else {
+      setStatus('idle');
+      setRemainingMs(initialSeconds * 1000);
+    }
+  };
+
+  const handleStopAlarm = () => {
+    stopAllSound();
+    endTimestampRef.current = null;
+    setStatus('idle');
+    setRemainingMs(initialSeconds * 1000);
+  };
+
+  const handleRestartAfterComplete = () => {
+    stopAllSound();
+    if (initialSeconds <= 0) {
+      setStatus('idle');
+      return;
+    }
+    soundEngine.unlock();
+    const durationMs = initialSeconds * 1000;
+    endTimestampRef.current = Date.now() + durationMs;
+    setRemainingMs(durationMs);
+    setStatus('running');
+  };
+
+  const handleAdjustRemaining = (deltaSeconds: number) => {
+    const deltaMs = deltaSeconds * 1000;
+    if (status === 'running' && endTimestampRef.current !== null) {
+      endTimestampRef.current += deltaMs;
+      setRemainingMs(Math.max(0, endTimestampRef.current - Date.now()));
+    } else if (status === 'paused') {
+      setRemainingMs((prev) => Math.max(1000, prev + deltaMs));
+    } else if (status === 'completed') {
+      stopAllSound();
+      soundEngine.unlock();
+      const nextMs = Math.max(1000, deltaMs);
+      endTimestampRef.current = Date.now() + nextMs;
+      setRemainingMs(nextMs);
+      setStatus('running');
+    }
+  };
+
+  const handleSelectPreset = (preset: TimerPreset) => {
+    stopAllSound();
+    endTimestampRef.current = null;
+    setStatus('idle');
+    setInitialSeconds(preset.totalSeconds);
+    setRemainingMs(preset.totalSeconds * 1000);
+    if (preset.isCustom) {
+      setTimerLabel(preset.label);
+    }
+  };
+
+  const handleAddCustomPreset = (label: string, totalSeconds: number) => {
+    const newPreset: TimerPreset = {
+      id: `custom-${Date.now()}`,
+      label,
+      totalSeconds,
+      isCustom: true,
+    };
+    setCustomPresets((prev) => [...prev, newPreset]);
+  };
+
+  const handleDeleteCustomPreset = (id: string) => {
+    setCustomPresets((prev) => prev.filter((p) => p.id !== id));
+  };
+
+  const handleUpdateSoundSettings = (next: Partial<SoundSettings>) => {
+    setSoundSettings((prev) => {
+      const updated = { ...prev, ...next };
+      soundEngine.setLiveVolume(updated.volume);
+      if (!updated.enabled || updated.volume <= 0) {
+        stopAllSound();
+      }
+      return updated;
+    });
+  };
+
+  const handleToggleTestSound = (presetId: SoundPresetId) => {
+    if (previewingPresetId === presetId) {
+      stopAllSound();
+      return;
+    }
+    soundEngine.unlock();
+    soundEngine.stop();
+    setPreviewingPresetId(presetId);
+    const volume = soundSettings.volume > 0 ? soundSettings.volume : 0.7;
+    soundEngine.playOnce(presetId, volume, () => {
+      setPreviewingPresetId((current) => (current === presetId ? null : current));
+    });
+  };
+
+  const handleUploadCustomMp3 = async (file: File) => {
+    stopAllSound();
+    await saveCustomAudio({
+      blob: file,
+      name: file.name,
+      size: file.size,
+    });
+    soundEngine.setCustomAudio(file);
+    setCustomSoundMeta({ name: file.name, size: file.size });
+    setSoundSettings((prev) => ({
+      ...prev,
+      presetId: 'custom',
+      enabled: true,
+    }));
+  };
+
+  const handleDeleteCustomMp3 = async () => {
+    stopAllSound();
+    await deleteCustomAudio();
+    soundEngine.setCustomAudio(null);
+    setCustomSoundMeta(null);
+    setSoundSettings((prev) => ({
+      ...prev,
+      presetId: prev.presetId === 'custom' ? 'bell' : prev.presetId,
+    }));
+  };
+
+  const handleToggleLiveAutostart = async (enabled: boolean) => {
+    setAutostartLoading(true);
+    try {
+      const res = await fetch('/api/windows/autostart', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled }),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { autostart?: boolean };
+        setAutostartEnabled(Boolean(data.autostart));
+      }
+    } finally {
+      setAutostartLoading(false);
+    }
+  };
+
+  const handleRequestNotifications = async () => {
+    if (typeof window === 'undefined' || !('Notification' in window)) return;
+    try {
+      const result = await Notification.requestPermission();
+      setNotificationPermission(result);
+    } catch {
+      // Ignore permission rejection
+    }
+  };
+
+  const handleNavClick = (sectionId: NavSection) => {
+    setActiveNav(sectionId);
+    const target = document.getElementById(sectionId);
+    if (target) {
+      target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+  };
+
+  const allPresets = [...DEFAULT_TIMER_PRESETS, ...customPresets];
+
+  const navItems: { id: NavSection; label: string }[] = [
+    { id: 'timer-section', label: 'Таймер' },
+    { id: 'clock-section', label: 'Годинник' },
+    { id: 'presets-section', label: 'Інтервали' },
+    { id: 'sound-section', label: 'Сповіщення' },
+    { id: 'windows-section', label: 'Windows' },
+  ];
+
+  return (
+    <div className="min-h-screen bg-[#171d25] text-[#c7d5e0]">
+      {/* Steam Desktop Client Top Bar */}
+      <header className="bg-[#171a21] border-b border-[#2a3f5a]/70 sticky top-0 z-30">
+        <div className="max-w-6xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-8">
+          {/* Zone 1: Brand Wordmark */}
+          <a
+            href="#timer-section"
+            onClick={(e) => {
+              e.preventDefault();
+              handleNavClick('timer-section');
+            }}
+            className="flex items-center gap-2.5 font-display text-lg font-bold tracking-wide text-[#f3f4f6] hover:text-white whitespace-nowrap shrink-0"
+          >
+            <svg
+              viewBox="0 0 28 28"
+              className="w-7 h-7 shrink-0"
+              aria-hidden="true"
+            >
+              <circle cx="14" cy="14" r="13" fill="#1b2838" stroke="#66c0f4" strokeWidth="1.75" />
+              <circle cx="14" cy="14" r="3.5" fill="none" stroke="#c7d5e0" strokeWidth="1.75" />
+              <line x1="14" y1="14" x2="20" y2="9" stroke="#66c0f4" strokeWidth="2" strokeLinecap="round" />
+              <circle cx="20" cy="9" r="1.8" fill="#66c0f4" />
+            </svg>
+            <span>Хронометр</span>
+          </a>
+
+          {/* Zone 2: Clean Single-Line Steam Navigation Links */}
+          <nav
+            aria-label="Розділи"
+            className="hidden md:flex items-center gap-6 h-full"
+          >
+            {navItems.map((item) => {
+              const isActive = activeNav === item.id;
+              return (
+                <a
+                  key={item.id}
+                  href={`#${item.id}`}
+                  onClick={(e) => {
+                    e.preventDefault();
+                    handleNavClick(item.id);
+                  }}
+                  className={`h-full flex items-center text-sm font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 ${
+                    isActive
+                      ? 'border-[#1a9fff] text-[#66c0f4]'
+                      : 'border-transparent text-[#b8bcbf] hover:text-white'
+                  }`}
+                >
+                  {item.label}
+                </a>
+              );
+            })}
+          </nav>
+
+          {/* Zone 3: Single Primary Header Action */}
+          <div className="flex items-center shrink-0">
+            <button
+              type="button"
+              onClick={() =>
+                handleUpdateSoundSettings({ enabled: !soundSettings.enabled })
+              }
+              aria-label={
+                soundSettings.enabled ? 'Вимкнути звук' : 'Увімкнути звук'
+              }
+              className={`min-h-[38px] px-3.5 py-1.5 rounded text-xs font-medium flex items-center gap-2 border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                soundSettings.enabled
+                  ? 'bg-[#2a475e]/80 hover:bg-[#365c7a] border-[#3d6c8d]/60 text-[#66c0f4] hover:text-white'
+                  : 'bg-[#1e252e] hover:bg-[#27303c] border-[#2e3846] text-[#8f98a0] hover:text-[#c7d5e0]'
+              }`}
+            >
+              {soundSettings.enabled ? (
+                <>
+                  <Volume2 className="w-4 h-4" />
+                  <span>Звук увімк.</span>
+                </>
+              ) : (
+                <>
+                  <VolumeX className="w-4 h-4" />
+                  <span>Без звуку</span>
+                </>
+              )}
+            </button>
+          </div>
+        </div>
+      </header>
+
+      {/* Main Steam Client Workspace */}
+      <main className="max-w-6xl mx-auto px-4 sm:px-6 py-6 sm:py-8">
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+          {/* Primary Column: Countdown Timer + Windows Portable App */}
+          <div className="lg:col-span-7 flex flex-col gap-5">
+            <CountdownInstrument
+              status={status}
+              initialSeconds={initialSeconds}
+              remainingMs={remainingMs}
+              timerLabel={timerLabel}
+              use24Hour={use24Hour}
+              soundEnabled={soundSettings.enabled && soundSettings.volume > 0}
+              onLabelChange={setTimerLabel}
+              onSetDuration={handleSetDuration}
+              onAdjustRemaining={handleAdjustRemaining}
+              onStart={handleStart}
+              onPause={handlePause}
+              onResume={handleResume}
+              onReset={handleReset}
+              onStopAlarm={handleStopAlarm}
+              onRestartAfterComplete={handleRestartAfterComplete}
+            />
+            <WindowsPortableCard
+              isWindowsHost={isWindowsHost}
+              autostartEnabled={autostartEnabled}
+              autostartLoading={autostartLoading}
+              onToggleLiveAutostart={handleToggleLiveAutostart}
+            />
+          </div>
+
+          {/* Secondary Column: Live Clock + Presets Library & Audio Alerts */}
+          <div className="lg:col-span-5 flex flex-col gap-5">
+            <LiveClockCard
+              use24Hour={use24Hour}
+              onToggle24Hour={() => setUse24Hour((prev) => !prev)}
+            />
+            <PresetsAndSoundPanel
+              presets={allPresets}
+              activeDurationSeconds={initialSeconds}
+              isTimerRunning={status === 'running' || status === 'paused'}
+              soundSettings={soundSettings}
+              customSoundMeta={customSoundMeta}
+              previewingPresetId={previewingPresetId}
+              notificationPermission={notificationPermission}
+              onSelectPreset={handleSelectPreset}
+              onAddCustomPreset={handleAddCustomPreset}
+              onDeleteCustomPreset={handleDeleteCustomPreset}
+              onUpdateSoundSettings={handleUpdateSoundSettings}
+              onToggleTestSound={handleToggleTestSound}
+              onUploadCustomMp3={handleUploadCustomMp3}
+              onDeleteCustomMp3={handleDeleteCustomMp3}
+              onRequestNotifications={handleRequestNotifications}
+            />
+          </div>
+        </div>
+      </main>
+    </div>
+  );
+}
