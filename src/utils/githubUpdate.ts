@@ -1,3 +1,8 @@
+export const LOCKED_GITHUB_REPO_URL =
+  'https://github.com/ArtemLeonidovich/Alarm-watch-UKR';
+export const LOCKED_GITHUB_REPO_SLUG = 'ArtemLeonidovich/Alarm-watch-UKR';
+export const DEFAULT_GITHUB_BRANCH = 'main';
+
 export interface GitHubUpdateCheckResult {
   repo: string;
   branch: string;

@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { BellRing, Mic, Minus, Pause, Play, Plus, RotateCcw, VolumeX } from 'lucide-react';
 import { TimerStatus, formatDuration, splitSeconds } from '../types/timer';
+import { unlockVoicePlayback } from '../utils/voiceRecorder';
 import {
   AssistantClientAction,
   GeminiVoiceAssistantBar,
@@ -44,6 +45,7 @@ export function CountdownInstrument({
   onExecuteAssistantActions,
 }: CountdownInstrumentProps) {
   const [isVoiceOpen, setIsVoiceOpen] = useState(false);
+  const [isVoiceListening, setIsVoiceListening] = useState(false);
   const [voiceTriggerNonce, setVoiceTriggerNonce] = useState(0);
 
   const remainingSeconds = Math.ceil(remainingMs / 1000);
@@ -141,23 +143,24 @@ export function CountdownInstrument({
           <button
             type="button"
             onClick={() => {
+              unlockVoicePlayback();
               if (!isVoiceOpen) {
                 setIsVoiceOpen(true);
-                setVoiceTriggerNonce((n) => n + 1);
-              } else {
-                setVoiceTriggerNonce((n) => n + 1);
               }
+              setVoiceTriggerNonce((n) => n + 1);
             }}
             aria-expanded={isVoiceOpen}
             title="Голосовий помічник Gemini"
             className={`min-h-[40px] px-3.5 py-2 rounded text-xs font-medium border flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-              isVoiceOpen
+              isVoiceListening
+                ? 'bg-[#cd412b] border-[#f06b55] text-white'
+                : isVoiceOpen
                 ? 'bg-[#2a475e] border-[#66c0f4]/70 text-white'
                 : 'bg-[#141c26] hover:bg-[#2a475e] border-[#2a3f5a] hover:border-[#66c0f4]/50 text-[#66c0f4] hover:text-white'
             }`}
           >
             <Mic className="w-4 h-4 shrink-0" />
-            <span>Голос Gemini</span>
+            <span>{isVoiceListening ? 'Слухаю...' : 'Голос Gemini'}</span>
           </button>
         </div>
       </div>
@@ -169,8 +172,12 @@ export function CountdownInstrument({
         initialSeconds={initialSeconds}
         remainingSeconds={remainingSeconds}
         timerLabel={timerLabel}
+        onListeningChange={setIsVoiceListening}
         onExecuteActions={onExecuteAssistantActions}
-        onClose={() => setIsVoiceOpen(false)}
+        onClose={() => {
+          setIsVoiceListening(false);
+          setIsVoiceOpen(false);
+        }}
       />
 
       {/* Steam Notification-Style Completion Alert */}

@@ -9,7 +9,7 @@ import {
   processVoiceOrTextCommand,
   type TimerContextPayload,
 } from './src/server/geminiAssistant.ts';
-import { parseGitHubRepo } from './src/utils/githubUpdate.ts';
+import { LOCKED_GITHUB_REPO_SLUG } from './src/utils/githubUpdate.ts';
 import {
   buildChronometerVbs,
   buildHostPs1,
@@ -90,7 +90,7 @@ async function startServer() {
     res.json({
       isWindowsHost: false,
       autostart: false,
-      repo: process.env.GITHUB_REPO ?? '',
+      repo: LOCKED_GITHUB_REPO_SLUG,
       branch: process.env.GITHUB_BRANCH ?? 'main',
       autoUpdate: false,
       installedSha: '',
@@ -99,16 +99,8 @@ async function startServer() {
 
   // Real GitHub repository update check endpoint
   app.get('/api/update/check', async (req, res) => {
-    const rawRepo = String(req.query.repo ?? process.env.GITHUB_REPO ?? '');
     const branch = String(req.query.branch ?? process.env.GITHUB_BRANCH ?? 'main').trim() || 'main';
-    const repo = parseGitHubRepo(rawRepo);
-
-    if (!repo) {
-      res.status(400).json({
-        error: 'Вкажіть коректний репозиторій GitHub у форматі owner/repo або посилання.',
-      });
-      return;
-    }
+    const repo = LOCKED_GITHUB_REPO_SLUG;
 
     const headers: Record<string, string> = {
       'User-Agent': 'Chronometer-Steam-App',
@@ -116,14 +108,34 @@ async function startServer() {
     };
 
     try {
-      const commitResp = await fetch(
-        `https://api.github.com/repos/${repo}/commits/${encodeURIComponent(branch)}`,
+      let effectiveBranch = branch;
+      let commitResp = await fetch(
+        `https://api.github.com/repos/${repo}/commits/${encodeURIComponent(effectiveBranch)}`,
         { headers }
       );
 
       if (commitResp.status === 404 || commitResp.status === 422) {
+        const repoResp = await fetch(`https://api.github.com/repos/${repo}`, {
+          headers,
+        });
+        if (repoResp.ok) {
+          const repoMeta = (await repoResp.json()) as { default_branch?: string };
+          if (
+            repoMeta.default_branch &&
+            repoMeta.default_branch !== effectiveBranch
+          ) {
+            effectiveBranch = repoMeta.default_branch;
+            commitResp = await fetch(
+              `https://api.github.com/repos/${repo}/commits/${encodeURIComponent(effectiveBranch)}`,
+              { headers }
+            );
+          }
+        }
+      }
+
+      if (commitResp.status === 404 || commitResp.status === 422) {
         res.status(404).json({
-          error: `Репозиторій «${repo}» або гілку «${branch}» не знайдено (або він приватний).`,
+          error: `Репозиторій «${repo}» або гілку «${effectiveBranch}» не знайдено (або він приватний).`,
         });
         return;
       }
@@ -180,7 +192,7 @@ async function startServer() {
 
       res.json({
         repo,
-        branch,
+        branch: effectiveBranch,
         latestSha,
         shortSha,
         commitMessage,
@@ -202,7 +214,7 @@ async function startServer() {
     try {
       const autostart = req.query.autostart === '1' || req.query.autostart === 'true';
       const autoUpdate = req.query.autoUpdate === '1' || req.query.autoUpdate === 'true';
-      const repo = parseGitHubRepo(String(req.query.repo ?? '')) ?? '';
+      const repo = LOCKED_GITHUB_REPO_SLUG;
       const branch = String(req.query.branch ?? 'main').trim() || 'main';
 
       const distDir = await ensureDistBuilt();

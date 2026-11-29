@@ -1,7 +1,7 @@
-import { useRef } from 'react';
 import {
   Check,
   GitBranch,
+  Lock,
   RefreshCw,
   RotateCcw,
   SlidersHorizontal,
@@ -25,7 +25,6 @@ interface InterfaceSettingsCardProps {
   updateStatusMessage: string | null;
   updateError: string | null;
   hasUpdateAvailable: boolean;
-  onChangeGithubRepo: (repo: string) => void;
   onChangeGithubBranch: (branch: string) => void;
   onToggleAutoUpdate: (enabled: boolean) => void;
   onCheckForUpdates: () => Promise<void>;
@@ -64,21 +63,12 @@ export function InterfaceSettingsCard({
   updateStatusMessage,
   updateError,
   hasUpdateAvailable,
-  onChangeGithubRepo,
   onChangeGithubBranch,
   onToggleAutoUpdate,
   onCheckForUpdates,
   onApplyUpdate,
 }: InterfaceSettingsCardProps) {
   const isModified = uiScale !== 100 || uiTransparency !== 0;
-  const repoInputRef = useRef<HTMLInputElement | null>(null);
-
-  const handleActionWithRepoCheck = async (action: () => Promise<void>) => {
-    if (!githubRepo.trim()) {
-      repoInputRef.current?.focus();
-    }
-    await action();
-  };
 
   return (
     <section
@@ -217,19 +207,30 @@ export function InterfaceSettingsCard({
           <div className="sm:col-span-8">
             <label
               htmlFor="github-repo-input"
-              className="block text-xs text-[#8f98a0] mb-1.5"
+              className="flex items-center justify-between gap-2 text-xs text-[#8f98a0] mb-1.5"
             >
-              Репозиторій GitHub (owner/repo або URL)
+              <span>Репозиторій GitHub</span>
+              <span className="inline-flex items-center gap-1 text-[#66c0f4]">
+                <Lock className="w-3 h-3" />
+                <span>Зафіксовано</span>
+              </span>
             </label>
-            <input
-              ref={repoInputRef}
-              id="github-repo-input"
-              type="text"
-              value={githubRepo}
-              onChange={(e) => onChangeGithubRepo(e.target.value)}
-              placeholder="напр. username/chronometer"
-              className="w-full h-10 px-3 text-sm rounded bg-[#0e141b] border border-[#2a3f5a] text-[#f3f4f6] placeholder:text-[#5c6874] focus:outline-none focus:border-[#66c0f4] transition-colors"
-            />
+            <div className="relative">
+              <input
+                id="github-repo-input"
+                type="text"
+                value={githubRepo}
+                readOnly
+                disabled
+                aria-readonly="true"
+                title="Офіційний репозиторій зафіксовано"
+                className="w-full h-10 pl-3 pr-9 text-sm rounded bg-[#0a0f15] border border-[#233346] text-[#9fb2c7] cursor-not-allowed select-all focus:outline-none"
+              />
+              <Lock
+                aria-hidden="true"
+                className="w-3.5 h-3.5 text-[#5c6874] absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none"
+              />
+            </div>
           </div>
           <div className="sm:col-span-4">
             <label
@@ -318,7 +319,7 @@ export function InterfaceSettingsCard({
           <button
             type="button"
             disabled={isCheckingUpdate || isUpdatingApp}
-            onClick={() => void handleActionWithRepoCheck(onCheckForUpdates)}
+            onClick={() => void onCheckForUpdates()}
             className="min-h-[42px] px-4 py-2 rounded bg-[#2a475e] hover:bg-[#365c7a] disabled:opacity-60 text-[#66c0f4] hover:text-white border border-[#3d6c8d]/50 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             {isCheckingUpdate ? 'Перевірка...' : 'Перевірити оновлення'}
@@ -327,7 +328,7 @@ export function InterfaceSettingsCard({
           <button
             type="button"
             disabled={isUpdatingApp || isCheckingUpdate}
-            onClick={() => void handleActionWithRepoCheck(onApplyUpdate)}
+            onClick={() => void onApplyUpdate()}
             className="min-h-[42px] px-5 py-2 rounded bg-gradient-to-b from-[#75b022] to-[#588a1b] hover:from-[#8ed629] hover:to-[#6aa621] disabled:opacity-60 text-[#e5f8c8] hover:text-white border border-[#8ed629]/40 shadow-md shadow-black/25 text-xs font-medium flex items-center gap-2 transition-all whitespace-nowrap shrink-0 cursor-pointer"
           >
             <RefreshCw

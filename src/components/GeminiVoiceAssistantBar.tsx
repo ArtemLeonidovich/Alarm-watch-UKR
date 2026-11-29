@@ -1,6 +1,13 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Loader2, Mic, Send, Square, Volume2, X } from 'lucide-react';
 import { TimerStatus } from '../types/timer';
+import {
+  VoiceCaptureSession,
+  playReplyAudio,
+  startAutoVoiceCapture,
+  stopVoicePlayback,
+  unlockVoicePlayback,
+} from '../utils/voiceRecorder';
 
 export interface AssistantClientAction {
   type:
@@ -21,21 +28,9 @@ interface GeminiVoiceBarProps {
   initialSeconds: number;
   remainingSeconds: number;
   timerLabel: string;
+  onListeningChange: (listening: boolean) => void;
   onExecuteActions: (actions: AssistantClientAction[]) => void;
   onClose: () => void;
-}
-
-function blobToBase64(blob: Blob): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onloadend = () => {
-      const result = typeof reader.result === 'string' ? reader.result : '';
-      const commaIdx = result.indexOf(',');
-      resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : result);
-    };
-    reader.onerror = () => reject(new Error('Помилка читання аудіо.'));
-    reader.readAsDataURL(blob);
-  });
 }
 
 export function GeminiVoiceAssistantBar({
@@ -45,11 +40,13 @@ export function GeminiVoiceAssistantBar({
   initialSeconds,
   remainingSeconds,
   timerLabel,
+  onListeningChange,
   onExecuteActions,
   onClose,
 }: GeminiVoiceBarProps) {
-  const [isRecording, setIsRecording] = useState(false);
-  const [recordSeconds, setRecordSeconds] = useState(0);
+  const [isListening, setIsListening] = useState(false);
+  const [speechDetected, setSpeechDetected] = useState(false);
+  const [audioLevel, setAudioLevel] = useState(0);
   const [isProcessing, setIsProcessing] = useState(false);
   const [textInput, setTextInput] = useState('');
   const [transcript, setTranscript] = useState<string | null>(null);
@@ -57,11 +54,9 @@ export function GeminiVoiceAssistantBar({
   const [replyAudioBase64, setReplyAudioBase64] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
-  const streamRef = useRef<MediaStream | null>(null);
-  const chunksRef = useRef<BlobPart[]>([]);
-  const cancelledRef = useRef<boolean>(false);
-  const audioPlayerRef = useRef<HTMLAudioElement | null>(null);
+  const captureSessionRef = useRef<VoiceCaptureSession | null>(null);
+  const isListeningRef = useRef(false);
+  const speechDetectedRef = useRef(false);
 
   const timerContextRef = useRef({
     status: timerStatus,
@@ -76,202 +71,169 @@ export function GeminiVoiceAssistantBar({
     timerLabel,
   };
 
-  const stopMediaTracks = () => {
-    if (streamRef.current) {
-      for (const track of streamRef.current.getTracks()) {
-        track.stop();
+  useEffect(() => {
+    isListeningRef.current = isListening;
+    onListeningChange(isListening);
+  }, [isListening, onListeningChange]);
+
+  const sendCommand = useCallback(
+    async (payload: {
+      audioBase64?: string;
+      mimeType?: string;
+      textCommand?: string;
+    }) => {
+      setIsProcessing(true);
+      setErrorMsg(null);
+      try {
+        const ctx = timerContextRef.current;
+        const resp = await fetch('/api/gemini/voice-assistant', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            ...payload,
+            speakReply: true,
+            context: {
+              ...ctx,
+              currentTime: new Date().toLocaleTimeString('uk-UA'),
+            },
+          }),
+        });
+        const data = (await resp.json()) as {
+          transcript?: string;
+          replyText?: string;
+          actions?: AssistantClientAction[];
+          audioBase64?: string | null;
+          error?: string;
+        };
+        if (!resp.ok) {
+          throw new Error(data.error || 'Помилка голосового помічника Gemini.');
+        }
+
+        setTranscript(data.transcript ?? null);
+        setReplyText(data.replyText ?? null);
+        setReplyAudioBase64(data.audioBase64 ?? null);
+
+        if (data.actions && data.actions.length > 0) {
+          onExecuteActions(data.actions);
+        }
+        if (data.audioBase64 || data.replyText) {
+          void playReplyAudio(data.audioBase64 ?? null, data.replyText ?? undefined);
+        }
+      } catch (err) {
+        setErrorMsg(
+          err instanceof Error
+            ? err.message
+            : 'Не вдалося виконати голосову команду.'
+        );
+      } finally {
+        setIsProcessing(false);
       }
-      streamRef.current = null;
-    }
-  };
+    },
+    [onExecuteActions]
+  );
 
-  const stopReplyPlayback = () => {
-    if (audioPlayerRef.current) {
-      audioPlayerRef.current.pause();
-      audioPlayerRef.current = null;
-    }
-  };
+  const startAutoListening = useCallback(async () => {
+    if (isListeningRef.current || isProcessing) return;
 
-  const playReplyWav = (base64: string) => {
-    stopReplyPlayback();
-    const audio = new Audio(`data:audio/wav;base64,${base64}`);
-    audioPlayerRef.current = audio;
-    void audio.play().catch(() => {
-      // Ignore autoplay blocks
-    });
-  };
-
-  const sendCommand = async (payload: {
-    audioBase64?: string;
-    mimeType?: string;
-    textCommand?: string;
-  }) => {
-    setIsProcessing(true);
+    unlockVoicePlayback();
+    stopVoicePlayback();
     setErrorMsg(null);
+    setSpeechDetected(false);
+    speechDetectedRef.current = false;
+    setAudioLevel(0);
+
     try {
-      const ctx = timerContextRef.current;
-      const resp = await fetch('/api/gemini/voice-assistant', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          ...payload,
-          speakReply: true,
-          context: {
-            ...ctx,
-            currentTime: new Date().toLocaleTimeString('uk-UA'),
-          },
-        }),
+      setIsListening(true);
+      const session = await startAutoVoiceCapture({
+        onLevel: (level) => {
+          setAudioLevel(level);
+        },
+        onSpeechDetected: () => {
+          speechDetectedRef.current = true;
+          setSpeechDetected(true);
+        },
+        onComplete: (wavBase64) => {
+          captureSessionRef.current = null;
+          setIsListening(false);
+          setAudioLevel(0);
+          void sendCommand({ audioBase64: wavBase64, mimeType: 'audio/wav' });
+        },
+        onNoSpeech: () => {
+          captureSessionRef.current = null;
+          setIsListening(false);
+          setAudioLevel(0);
+          setErrorMsg('Голосової команди не виявлено. Натисніть «Голос Gemini» та говоріть одразу.');
+        },
+        onError: (msg) => {
+          captureSessionRef.current = null;
+          setIsListening(false);
+          setAudioLevel(0);
+          setErrorMsg(msg);
+        },
       });
-      const data = (await resp.json()) as {
-        transcript?: string;
-        replyText?: string;
-        actions?: AssistantClientAction[];
-        audioBase64?: string | null;
-        error?: string;
-      };
-      if (!resp.ok) {
-        throw new Error(data.error || 'Помилка голосового помічника Gemini.');
-      }
-
-      setTranscript(data.transcript ?? null);
-      setReplyText(data.replyText ?? null);
-      setReplyAudioBase64(data.audioBase64 ?? null);
-
-      if (data.actions && data.actions.length > 0) {
-        onExecuteActions(data.actions);
-      }
-      if (data.audioBase64) {
-        playReplyWav(data.audioBase64);
-      }
+      captureSessionRef.current = session;
     } catch (err) {
-      setErrorMsg(
-        err instanceof Error
-          ? err.message
-          : 'Не вдалося виконати голосову команду.'
-      );
-    } finally {
-      setIsProcessing(false);
+      captureSessionRef.current = null;
+      setIsListening(false);
+      setAudioLevel(0);
+      const raw = err instanceof Error ? err.message : '';
+      if (raw.includes('підтримується')) {
+        setErrorMsg(raw);
+      } else {
+        setErrorMsg(
+          'Немає доступу до мікрофона. Надайте дозвіл або введіть команду текстом нижче.'
+        );
+      }
     }
-  };
+  }, [isProcessing, sendCommand]);
 
-  const startRecording = async () => {
-    if (isRecording || isProcessing) return;
-    stopReplyPlayback();
-    setErrorMsg(null);
+  // Handle button click from CountdownInstrument:
+  // If idle -> start listening automatically; if already listening -> stop & send (or cancel if silent)
+  useEffect(() => {
+    if (!isOpen || triggerRecordNonce === 0) return;
 
-    if (
-      typeof navigator === 'undefined' ||
-      !navigator.mediaDevices ||
-      !navigator.mediaDevices.getUserMedia
-    ) {
-      setErrorMsg('Мікрофон не підтримується у цьому браузері. Введіть команду текстом.');
+    if (isListeningRef.current && captureSessionRef.current) {
+      if (speechDetectedRef.current) {
+        captureSessionRef.current.stopAndSend();
+      } else {
+        captureSessionRef.current.cancel();
+        captureSessionRef.current = null;
+        setIsListening(false);
+        setAudioLevel(0);
+      }
       return;
     }
 
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      streamRef.current = stream;
-      chunksRef.current = [];
-      cancelledRef.current = false;
-
-      const preferredMime = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
-        ? 'audio/webm;codecs=opus'
-        : MediaRecorder.isTypeSupported('audio/webm')
-        ? 'audio/webm'
-        : '';
-
-      const recorder = preferredMime
-        ? new MediaRecorder(stream, { mimeType: preferredMime })
-        : new MediaRecorder(stream);
-
-      recorder.ondataavailable = (ev) => {
-        if (ev.data.size > 0) {
-          chunksRef.current.push(ev.data);
-        }
-      };
-
-      recorder.onstop = () => {
-        stopMediaTracks();
-        setIsRecording(false);
-        if (cancelledRef.current) {
-          chunksRef.current = [];
-          return;
-        }
-        const mimeType = recorder.mimeType || 'audio/webm';
-        const blob = new Blob(chunksRef.current, { type: mimeType });
-        chunksRef.current = [];
-        if (blob.size < 256) {
-          setErrorMsg('Запис занадто короткий. Спробуйте ще раз.');
-          return;
-        }
-        void blobToBase64(blob).then((audioBase64) =>
-          sendCommand({ audioBase64, mimeType })
-        );
-      };
-
-      mediaRecorderRef.current = recorder;
-      recorder.start();
-      setRecordSeconds(0);
-      setIsRecording(true);
-    } catch {
-      stopMediaTracks();
-      setErrorMsg('Доступ до мікрофона відхилено. Ви можете ввести команду текстом нижче.');
-    }
-  };
-
-  const stopRecording = (cancel = false) => {
-    cancelledRef.current = cancel;
-    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
-      mediaRecorderRef.current.stop();
-    } else {
-      stopMediaTracks();
-      setIsRecording(false);
-    }
-  };
-
-  // Trigger recording automatically when button clicked
-  useEffect(() => {
-    if (isOpen && triggerRecordNonce > 0) {
-      void startRecording();
-    }
+    void startAutoListening();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [triggerRecordNonce]);
 
   useEffect(() => {
-    if (!isRecording) return;
-    const id = window.setInterval(() => {
-      setRecordSeconds((prev) => {
-        if (prev >= 29) {
-          stopRecording(false);
-          return prev;
-        }
-        return prev + 1;
-      });
-    }, 1000);
-    return () => window.clearInterval(id);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isRecording]);
-
-  useEffect(() => {
     if (!isOpen) {
-      stopRecording(true);
-      stopReplyPlayback();
+      if (captureSessionRef.current) {
+        captureSessionRef.current.cancel();
+        captureSessionRef.current = null;
+      }
+      setIsListening(false);
+      stopVoicePlayback();
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen]);
 
   useEffect(() => {
     return () => {
-      stopRecording(true);
-      stopReplyPlayback();
+      if (captureSessionRef.current) {
+        captureSessionRef.current.cancel();
+        captureSessionRef.current = null;
+      }
+      stopVoicePlayback();
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const handleTextSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     const cmd = textInput.trim();
     if (!cmd || isProcessing) return;
+    unlockVoicePlayback();
     setTextInput('');
     void sendCommand({ textCommand: cmd });
   };
@@ -302,33 +264,45 @@ export function GeminiVoiceAssistantBar({
         </button>
       </div>
 
-      {/* Live Recording / Processing Controls */}
-      {isRecording ? (
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded bg-[#16202d] border border-[#cd412b]/60 px-3.5 py-2.5">
-          <div className="flex items-center gap-2.5">
-            <span className="text-xs font-medium text-[#f06b55]">
-              Запис голосу...
+      {/* Auto-Recording with Silence Detection / Processing / Ready */}
+      {isListening ? (
+        <div className="rounded bg-[#16202d] border border-[#1a9fff]/60 px-3.5 py-3 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <span className="text-xs font-medium text-[#66c0f4]">
+              {speechDetected
+                ? 'Запис голосу... Надішлю автоматично після паузи'
+                : 'Слухаю... Скажіть команду зараз'}
             </span>
-            <span className="font-mono text-xs tabular-nums text-[#c7d5e0]">
-              00:{String(recordSeconds).padStart(2, '0')}
-            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  captureSessionRef.current?.cancel();
+                  captureSessionRef.current = null;
+                  setIsListening(false);
+                  setAudioLevel(0);
+                }}
+                className="min-h-[34px] px-3 py-1 text-xs font-medium rounded bg-[#1e252e] hover:bg-[#27303c] text-[#8f98a0] hover:text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                Скасувати
+              </button>
+              <button
+                type="button"
+                onClick={() => captureSessionRef.current?.stopAndSend()}
+                className="min-h-[34px] px-3 py-1 text-xs font-semibold rounded bg-[#2a475e] hover:bg-[#365c7a] text-[#66c0f4] hover:text-white flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Square className="w-3 h-3 fill-current" />
+                <span>Надіслати зараз</span>
+              </button>
+            </div>
           </div>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => stopRecording(true)}
-              className="min-h-[36px] px-3 py-1.5 text-xs font-medium rounded bg-[#1e252e] hover:bg-[#27303c] text-[#8f98a0] hover:text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              Скасувати
-            </button>
-            <button
-              type="button"
-              onClick={() => stopRecording(false)}
-              className="min-h-[36px] px-3.5 py-1.5 text-xs font-semibold rounded bg-[#cd412b] hover:bg-[#e04b33] text-white flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <Square className="w-3 h-3 fill-current" />
-              <span>Стоп і надіслати</span>
-            </button>
+
+          {/* Live Voice Input Level Meter */}
+          <div className="h-1.5 w-full rounded bg-[#0e141b] overflow-hidden">
+            <div
+              className="h-full bg-[#66c0f4] transition-transform duration-75 origin-left"
+              style={{ transform: `scaleX(${Math.max(0.04, audioLevel)})` }}
+            />
           </div>
         </div>
       ) : isProcessing ? (
@@ -340,11 +314,11 @@ export function GeminiVoiceAssistantBar({
         <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
           <button
             type="button"
-            onClick={() => void startRecording()}
+            onClick={() => void startAutoListening()}
             className="min-h-[40px] px-4 py-2 rounded bg-gradient-to-b from-[#2f88d6] to-[#1d6ab0] hover:from-[#439ceb] hover:to-[#287cc9] text-white text-xs font-medium border border-[#66c0f4]/40 flex items-center justify-center gap-2 transition-all whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Mic className="w-4 h-4" />
-            <span>Говорити</span>
+            <span>Сказати команду</span>
           </button>
 
           <form onSubmit={handleTextSubmit} className="flex-1 flex items-center gap-2">
@@ -352,7 +326,7 @@ export function GeminiVoiceAssistantBar({
               type="text"
               value={textInput}
               onChange={(e) => setTextInput(e.target.value)}
-              placeholder="Або введіть команду (напр. Постав таймер на 5 хвилин)"
+              placeholder="Або введіть текстом (напр. Постав таймер на 5 хвилин)"
               className="flex-1 min-w-0 h-10 px-3 text-xs rounded bg-[#0e141b] border border-[#2a3f5a] text-[#f3f4f6] placeholder:text-[#5c6874] focus:outline-none focus:border-[#66c0f4]"
             />
             <button
@@ -380,17 +354,18 @@ export function GeminiVoiceAssistantBar({
               <p className="text-[#66c0f4] leading-relaxed">
                 Gemini: <span className="text-white">{replyText}</span>
               </p>
-              {replyAudioBase64 && (
-                <button
-                  type="button"
-                  onClick={() => playReplyWav(replyAudioBase64)}
-                  title="Повторити озвучення"
-                  aria-label="Повторити озвучення відповіді"
-                  className="min-h-[28px] min-w-[28px] flex items-center justify-center rounded bg-[#18222e] hover:bg-[#2a475e] text-[#66c0f4] shrink-0 cursor-pointer"
-                >
-                  <Volume2 className="w-3.5 h-3.5" />
-                </button>
-              )}
+              <button
+                type="button"
+                onClick={() => {
+                  unlockVoicePlayback();
+                  void playReplyAudio(replyAudioBase64, replyText);
+                }}
+                title="Повторити озвучення"
+                aria-label="Повторити озвучення відповіді"
+                className="min-h-[28px] min-w-[28px] flex items-center justify-center rounded bg-[#18222e] hover:bg-[#2a475e] text-[#66c0f4] shrink-0 cursor-pointer"
+              >
+                <Volume2 className="w-3.5 h-3.5" />
+              </button>
             </div>
           )}
         </div>

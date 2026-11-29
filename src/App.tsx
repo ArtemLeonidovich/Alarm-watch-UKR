@@ -21,8 +21,10 @@ import {
   saveCustomAudio,
 } from './utils/customAudioStorage';
 import {
+  DEFAULT_GITHUB_BRANCH,
   GitHubUpdateCheckResult,
-  parseGitHubRepo,
+  LOCKED_GITHUB_REPO_SLUG,
+  LOCKED_GITHUB_REPO_URL,
 } from './utils/githubUpdate';
 import { soundEngine } from './utils/soundEngine';
 
@@ -32,7 +34,6 @@ const STORAGE_KEYS = {
   customPresets: 'chronometer_custom_presets_v1',
   uiScale: 'chronometer_ui_scale_v1',
   uiTransparency: 'chronometer_ui_transparency_v1',
-  githubRepo: 'chronometer_github_repo_v1',
   githubBranch: 'chronometer_github_branch_v1',
   autoUpdate: 'chronometer_auto_update_v1',
   installedSha: 'chronometer_installed_sha_v1',
@@ -78,18 +79,12 @@ export default function App() {
     return 0;
   });
 
-  const [githubRepo, setGithubRepo] = useState<string>(() => {
-    try {
-      return localStorage.getItem(STORAGE_KEYS.githubRepo) ?? '';
-    } catch {
-      return '';
-    }
-  });
+  const githubRepo = LOCKED_GITHUB_REPO_URL;
   const [githubBranch, setGithubBranch] = useState<string>(() => {
     try {
-      return localStorage.getItem(STORAGE_KEYS.githubBranch) ?? 'main';
+      return localStorage.getItem(STORAGE_KEYS.githubBranch) ?? DEFAULT_GITHUB_BRANCH;
     } catch {
-      return 'main';
+      return DEFAULT_GITHUB_BRANCH;
     }
   });
   const [autoUpdateEnabled, setAutoUpdateEnabled] = useState<boolean>(() => {
@@ -189,9 +184,6 @@ export default function App() {
           if (!active || !data) return;
           setIsWindowsHost(Boolean(data.isWindowsHost));
           setAutostartEnabled(Boolean(data.autostart));
-          if (data.repo && !localStorage.getItem(STORAGE_KEYS.githubRepo)) {
-            setGithubRepo(data.repo);
-          }
           if (data.branch && !localStorage.getItem(STORAGE_KEYS.githubBranch)) {
             setGithubBranch(data.branch);
           }
@@ -298,14 +290,13 @@ export default function App() {
 
   useEffect(() => {
     try {
-      localStorage.setItem(STORAGE_KEYS.githubRepo, githubRepo);
       localStorage.setItem(STORAGE_KEYS.githubBranch, githubBranch);
       localStorage.setItem(STORAGE_KEYS.autoUpdate, String(autoUpdateEnabled));
       localStorage.setItem(STORAGE_KEYS.installedSha, installedSha);
     } catch {
       // Ignore
     }
-  }, [githubRepo, githubBranch, autoUpdateEnabled, installedSha]);
+  }, [githubBranch, autoUpdateEnabled, installedSha]);
 
   useEffect(() => {
     return () => {
@@ -558,15 +549,15 @@ export default function App() {
   };
 
   const syncWindowsUpdateConfig = useCallback(
-    async (nextRepo: string, nextBranch: string, nextAutoUpdate: boolean) => {
+    async (nextBranch: string, nextAutoUpdate: boolean) => {
       if (!isWindowsHost) return;
       try {
         await fetch('/api/windows/update-config', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            repo: nextRepo,
-            branch: nextBranch || 'main',
+            repo: LOCKED_GITHUB_REPO_SLUG,
+            branch: nextBranch || DEFAULT_GITHUB_BRANCH,
             autoUpdate: nextAutoUpdate,
           }),
         });
@@ -577,44 +568,20 @@ export default function App() {
     [isWindowsHost]
   );
 
-  const handleChangeGithubRepo = (value: string) => {
-    setGithubRepo(value);
-    setUpdateError(null);
-    setUpdateStatusMessage(null);
-    const parsed = parseGitHubRepo(value);
-    if (parsed) {
-      void syncWindowsUpdateConfig(parsed, githubBranch, autoUpdateEnabled);
-    }
-  };
-
   const handleChangeGithubBranch = (value: string) => {
     setGithubBranch(value);
     setUpdateError(null);
-    const parsed = parseGitHubRepo(githubRepo);
-    if (parsed) {
-      void syncWindowsUpdateConfig(parsed, value, autoUpdateEnabled);
-    }
+    void syncWindowsUpdateConfig(value, autoUpdateEnabled);
   };
 
   const handleToggleAutoUpdate = (enabled: boolean) => {
     setAutoUpdateEnabled(enabled);
-    const parsed = parseGitHubRepo(githubRepo) ?? githubRepo.trim();
-    void syncWindowsUpdateConfig(parsed, githubBranch, enabled);
+    void syncWindowsUpdateConfig(githubBranch, enabled);
   };
 
   const runCheckForUpdates = useCallback(
     async (silent = false): Promise<GitHubUpdateCheckResult | null> => {
-      const parsedRepo = parseGitHubRepo(githubRepo);
-      const branch = githubBranch.trim() || 'main';
-      if (!parsedRepo) {
-        if (!silent) {
-          setUpdateError(
-            'Вкажіть коректний репозиторій GitHub (наприклад, username/chronometer).'
-          );
-          setUpdateStatusMessage(null);
-        }
-        return null;
-      }
+      const branch = githubBranch.trim() || DEFAULT_GITHUB_BRANCH;
 
       if (!silent) {
         setIsCheckingUpdate(true);
@@ -623,7 +590,10 @@ export default function App() {
       }
 
       try {
-        const params = new URLSearchParams({ repo: parsedRepo, branch });
+        const params = new URLSearchParams({
+          repo: LOCKED_GITHUB_REPO_SLUG,
+          branch,
+        });
         const resp = await fetch(`/api/update/check?${params.toString()}`);
         const data = (await resp.json()) as GitHubUpdateCheckResult & {
           error?: string;
@@ -659,19 +629,11 @@ export default function App() {
         }
       }
     },
-    [githubRepo, githubBranch, installedSha]
+    [githubBranch, installedSha]
   );
 
   const handleApplyUpdate = useCallback(async () => {
-    const parsedRepo = parseGitHubRepo(githubRepo);
-    const branch = githubBranch.trim() || 'main';
-    if (!parsedRepo) {
-      setUpdateError(
-        'Вкажіть репозиторій GitHub (наприклад, username/chronometer), щоб оновити програму.'
-      );
-      setUpdateStatusMessage(null);
-      return;
-    }
+    const branch = githubBranch.trim() || DEFAULT_GITHUB_BRANCH;
 
     setIsUpdatingApp(true);
     setUpdateError(null);
@@ -682,7 +644,7 @@ export default function App() {
         const resp = await fetch('/api/windows/update', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ repo: parsedRepo, branch }),
+          body: JSON.stringify({ repo: LOCKED_GITHUB_REPO_SLUG, branch }),
         });
         const data = (await resp.json()) as {
           updated?: boolean;
@@ -722,13 +684,11 @@ export default function App() {
     } finally {
       setIsUpdatingApp(false);
     }
-  }, [githubRepo, githubBranch, isWindowsHost, runCheckForUpdates]);
+  }, [githubBranch, isWindowsHost, runCheckForUpdates]);
 
   // Automatic background GitHub update watcher when checkbox is enabled
   useEffect(() => {
     if (!autoUpdateEnabled) return;
-    const parsedRepo = parseGitHubRepo(githubRepo);
-    if (!parsedRepo) return;
 
     const checkAndAutoUpdate = async () => {
       const checked = await runCheckForUpdates(true);
@@ -754,7 +714,7 @@ export default function App() {
       window.clearTimeout(initialTimer);
       window.clearInterval(periodicTimer);
     };
-  }, [autoUpdateEnabled, githubRepo, installedSha, runCheckForUpdates, handleApplyUpdate]);
+  }, [autoUpdateEnabled, installedSha, runCheckForUpdates, handleApplyUpdate]);
 
   const handleExecuteAssistantActions = (actions: AssistantClientAction[]) => {
     for (const action of actions) {
@@ -998,7 +958,6 @@ export default function App() {
                   installedSha &&
                   updateCheckResult.latestSha !== installedSha
               )}
-              onChangeGithubRepo={handleChangeGithubRepo}
               onChangeGithubBranch={handleChangeGithubBranch}
               onToggleAutoUpdate={handleToggleAutoUpdate}
               onCheckForUpdates={async () => {
@@ -1010,7 +969,7 @@ export default function App() {
               isWindowsHost={isWindowsHost}
               autostartEnabled={autostartEnabled}
               autostartLoading={autostartLoading}
-              githubRepo={githubRepo}
+              githubRepo={LOCKED_GITHUB_REPO_SLUG}
               githubBranch={githubBranch}
               autoUpdateEnabled={autoUpdateEnabled}
               onToggleLiveAutostart={handleToggleLiveAutostart}
