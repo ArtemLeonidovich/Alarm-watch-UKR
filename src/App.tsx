@@ -8,7 +8,9 @@ import { PresetsAndSoundPanel } from './components/PresetsAndSoundPanel';
 import { WindowsPortableCard } from './components/WindowsPortableCard';
 import {
   CustomSoundMeta,
+  DEFAULT_QUICK_ADD_OPTIONS,
   DEFAULT_TIMER_PRESETS,
+  QuickAddOption,
   SoundPresetId,
   SoundSettings,
   TimerPreset,
@@ -32,6 +34,7 @@ const STORAGE_KEYS = {
   use24Hour: 'chronometer_24h_v1',
   sound: 'chronometer_sound_v1',
   customPresets: 'chronometer_custom_presets_v1',
+  quickAddOptions: 'chronometer_quick_add_v1',
   uiScale: 'chronometer_ui_scale_v1',
   uiTransparency: 'chronometer_ui_transparency_v1',
   githubBranch: 'chronometer_github_branch_v1',
@@ -145,6 +148,31 @@ export default function App() {
     return [];
   });
 
+  const [quickAddOptions, setQuickAddOptions] = useState<QuickAddOption[]>(() => {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEYS.quickAddOptions);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          const valid = parsed.filter(
+            (item): item is QuickAddOption =>
+              item &&
+              typeof item.id === 'string' &&
+              typeof item.label === 'string' &&
+              typeof item.deltaSeconds === 'number' &&
+              item.deltaSeconds > 0
+          );
+          if (valid.length > 0 || parsed.length === 0) {
+            return valid;
+          }
+        }
+      }
+    } catch {
+      // Ignore storage read errors
+    }
+    return DEFAULT_QUICK_ADD_OPTIONS;
+  });
+
   const [notificationPermission, setNotificationPermission] = useState<
     NotificationPermission | 'unsupported'
   >(() => {
@@ -255,6 +283,17 @@ export default function App() {
       // Ignore
     }
   }, [customPresets]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        STORAGE_KEYS.quickAddOptions,
+        JSON.stringify(quickAddOptions)
+      );
+    } catch {
+      // Ignore
+    }
+  }, [quickAddOptions]);
 
   useEffect(() => {
     const clampedScale = Math.max(75, Math.min(125, uiScale));
@@ -477,6 +516,35 @@ export default function App() {
 
   const handleDeleteCustomPreset = (id: string) => {
     setCustomPresets((prev) => prev.filter((p) => p.id !== id));
+  };
+
+  const handleAddQuickAddOption = (label: string, deltaSeconds: number) => {
+    const newOption: QuickAddOption = {
+      id: `qa-${Date.now()}`,
+      label,
+      deltaSeconds,
+    };
+    setQuickAddOptions((prev) => [...prev, newOption]);
+  };
+
+  const handleUpdateQuickAddOption = (
+    id: string,
+    label: string,
+    deltaSeconds: number
+  ) => {
+    setQuickAddOptions((prev) =>
+      prev.map((item) =>
+        item.id === id ? { ...item, label, deltaSeconds } : item
+      )
+    );
+  };
+
+  const handleDeleteQuickAddOption = (id: string) => {
+    setQuickAddOptions((prev) => prev.filter((item) => item.id !== id));
+  };
+
+  const handleResetQuickAddOptions = () => {
+    setQuickAddOptions(DEFAULT_QUICK_ADD_OPTIONS);
   };
 
   const handleUpdateSoundSettings = (next: Partial<SoundSettings>) => {
@@ -924,6 +992,7 @@ export default function App() {
               timerLabel={timerLabel}
               use24Hour={use24Hour}
               soundEnabled={soundSettings.enabled && soundSettings.volume > 0}
+              quickAddOptions={quickAddOptions}
               onLabelChange={setTimerLabel}
               onSetDuration={handleSetDuration}
               onAdjustRemaining={handleAdjustRemaining}
@@ -934,6 +1003,10 @@ export default function App() {
               onStopAlarm={handleStopAlarm}
               onRestartAfterComplete={handleRestartAfterComplete}
               onExecuteAssistantActions={handleExecuteAssistantActions}
+              onAddQuickAddOption={handleAddQuickAddOption}
+              onUpdateQuickAddOption={handleUpdateQuickAddOption}
+              onDeleteQuickAddOption={handleDeleteQuickAddOption}
+              onResetQuickAddOptions={handleResetQuickAddOptions}
             />
             <InterfaceSettingsCard
               uiScale={uiScale}

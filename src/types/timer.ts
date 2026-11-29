@@ -20,6 +20,12 @@ export interface TimerPreset {
   isCustom?: boolean;
 }
 
+export interface QuickAddOption {
+  id: string;
+  label: string;
+  deltaSeconds: number;
+}
+
 export interface SoundSettings {
   enabled: boolean;
   presetId: SoundPresetId;
@@ -48,6 +54,13 @@ export const SOUND_PRESETS: SoundPreset[] = [
     name: 'Будильник',
     description: 'Виразний ритмічний сигнал',
   },
+];
+
+export const DEFAULT_QUICK_ADD_OPTIONS: QuickAddOption[] = [
+  { id: 'qa-30s', label: '+30 сек', deltaSeconds: 30 },
+  { id: 'qa-1m', label: '+1 хв', deltaSeconds: 60 },
+  { id: 'qa-5m', label: '+5 хв', deltaSeconds: 300 },
+  { id: 'qa-10m', label: '+10 хв', deltaSeconds: 600 },
 ];
 
 export const DEFAULT_TIMER_PRESETS: TimerPreset[] = [

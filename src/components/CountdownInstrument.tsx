@@ -1,6 +1,24 @@
 import { useState } from 'react';
-import { BellRing, Mic, Minus, Pause, Play, Plus, RotateCcw, VolumeX } from 'lucide-react';
-import { TimerStatus, formatDuration, splitSeconds } from '../types/timer';
+import {
+  BellRing,
+  Check,
+  Mic,
+  Minus,
+  Pause,
+  Pencil,
+  Play,
+  Plus,
+  RotateCcw,
+  Trash2,
+  VolumeX,
+  X,
+} from 'lucide-react';
+import {
+  QuickAddOption,
+  TimerStatus,
+  formatDuration,
+  splitSeconds,
+} from '../types/timer';
 import { unlockVoicePlayback } from '../utils/voiceRecorder';
 import {
   AssistantClientAction,
@@ -14,6 +32,7 @@ interface CountdownInstrumentProps {
   timerLabel: string;
   use24Hour: boolean;
   soundEnabled: boolean;
+  quickAddOptions: QuickAddOption[];
   onLabelChange: (label: string) => void;
   onSetDuration: (seconds: number) => void;
   onAdjustRemaining: (deltaSeconds: number) => void;
@@ -24,6 +43,18 @@ interface CountdownInstrumentProps {
   onStopAlarm: () => void;
   onRestartAfterComplete: () => void;
   onExecuteAssistantActions: (actions: AssistantClientAction[]) => void;
+  onAddQuickAddOption: (label: string, deltaSeconds: number) => void;
+  onUpdateQuickAddOption: (id: string, label: string, deltaSeconds: number) => void;
+  onDeleteQuickAddOption: (id: string) => void;
+  onResetQuickAddOptions: () => void;
+}
+
+function buildAutoQuickLabel(h: number, m: number, s: number): string {
+  const parts: string[] = [];
+  if (h > 0) parts.push(`${h} год`);
+  if (m > 0) parts.push(`${m} хв`);
+  if (s > 0) parts.push(`${s} сек`);
+  return parts.length > 0 ? `+${parts.join(' ')}` : '+0 сек';
 }
 
 export function CountdownInstrument({
@@ -33,6 +64,7 @@ export function CountdownInstrument({
   timerLabel,
   use24Hour,
   soundEnabled,
+  quickAddOptions,
   onLabelChange,
   onSetDuration,
   onAdjustRemaining,
@@ -43,10 +75,69 @@ export function CountdownInstrument({
   onStopAlarm,
   onRestartAfterComplete,
   onExecuteAssistantActions,
+  onAddQuickAddOption,
+  onUpdateQuickAddOption,
+  onDeleteQuickAddOption,
+  onResetQuickAddOptions,
 }: CountdownInstrumentProps) {
   const [isVoiceOpen, setIsVoiceOpen] = useState(false);
   const [isVoiceListening, setIsVoiceListening] = useState(false);
   const [voiceTriggerNonce, setVoiceTriggerNonce] = useState(0);
+
+  const [isEditingQuickAdd, setIsEditingQuickAdd] = useState(false);
+  const [quickAddFormMode, setQuickAddFormMode] = useState<'closed' | 'add' | 'edit'>('closed');
+  const [editingQuickAddId, setEditingQuickAddId] = useState<string | null>(null);
+  const [qaLabel, setQaLabel] = useState('');
+  const [qaHours, setQaHours] = useState(0);
+  const [qaMinutes, setQaMinutes] = useState(2);
+  const [qaSeconds, setQaSeconds] = useState(0);
+  const [qaError, setQaError] = useState<string | null>(null);
+
+  const openAddQuickAddForm = () => {
+    setQaError(null);
+    setEditingQuickAddId(null);
+    setQaLabel('');
+    setQaHours(0);
+    setQaMinutes(2);
+    setQaSeconds(0);
+    setQuickAddFormMode('add');
+  };
+
+  const openEditQuickAddForm = (item: QuickAddOption) => {
+    const parts = splitSeconds(item.deltaSeconds);
+    setQaError(null);
+    setEditingQuickAddId(item.id);
+    setQaLabel(item.label);
+    setQaHours(parts.hours);
+    setQaMinutes(parts.minutes);
+    setQaSeconds(parts.seconds);
+    setQuickAddFormMode('edit');
+  };
+
+  const closeQuickAddForm = () => {
+    setQuickAddFormMode('closed');
+    setEditingQuickAddId(null);
+    setQaError(null);
+  };
+
+  const handleSaveQuickAdd = (e: React.FormEvent) => {
+    e.preventDefault();
+    const h = Math.max(0, Math.min(99, Number.isNaN(qaHours) ? 0 : qaHours));
+    const m = Math.max(0, Math.min(59, Number.isNaN(qaMinutes) ? 0 : qaMinutes));
+    const s = Math.max(0, Math.min(59, Number.isNaN(qaSeconds) ? 0 : qaSeconds));
+    const total = h * 3600 + m * 60 + s;
+    if (total <= 0) {
+      setQaError('Вкажіть час більше 0 секунд.');
+      return;
+    }
+    const finalLabel = qaLabel.trim() || buildAutoQuickLabel(h, m, s);
+    if (quickAddFormMode === 'edit' && editingQuickAddId) {
+      onUpdateQuickAddOption(editingQuickAddId, finalLabel, total);
+    } else {
+      onAddQuickAddOption(finalLabel, total);
+    }
+    closeQuickAddForm();
+  };
 
   const remainingSeconds = Math.ceil(remainingMs / 1000);
   const displaySeconds = status === 'idle' ? initialSeconds : remainingSeconds;
@@ -384,28 +475,275 @@ export function CountdownInstrument({
 
       {/* Bottom Controls Row */}
       <div className="flex flex-col gap-4 pt-5 border-t border-[#2a3f5a]/80">
-        {/* Quick Time Additions */}
-        <div className="flex flex-wrap items-center justify-center gap-2">
-          <span className="text-xs text-[#8f98a0] mr-1">Швидко додати:</span>
-          {[
-            { label: '+30 сек', delta: 30 },
-            { label: '+1 хв', delta: 60 },
-            { label: '+5 хв', delta: 300 },
-            { label: '+10 хв', delta: 600 },
-          ].map((item) => (
+        {/* Quick Time Additions (Customizable) */}
+        <div className="flex flex-col gap-3">
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            <span className="text-xs text-[#8f98a0] mr-1">Швидко додати:</span>
+
+            {quickAddOptions.map((item) => {
+              const isBeingEdited =
+                quickAddFormMode === 'edit' && editingQuickAddId === item.id;
+              return isEditingQuickAdd ? (
+                <div
+                  key={item.id}
+                  className={`inline-flex items-center rounded border overflow-hidden transition-colors ${
+                    isBeingEdited
+                      ? 'bg-[#253f58] border-[#66c0f4]'
+                      : 'bg-[#141c26] border-[#35506d]'
+                  }`}
+                >
+                  <button
+                    type="button"
+                    onClick={() => openEditQuickAddForm(item)}
+                    title={`Змінити «${item.label}»`}
+                    className="min-h-[38px] pl-3 pr-2 py-1 text-xs font-medium text-[#c7d5e0] hover:text-white flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                  >
+                    <Pencil className="w-3 h-3 text-[#66c0f4]" />
+                    <span>{item.label}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (editingQuickAddId === item.id) {
+                        closeQuickAddForm();
+                      }
+                      onDeleteQuickAddOption(item.id);
+                    }}
+                    aria-label={`Видалити кнопку ${item.label}`}
+                    title="Видалити кнопку"
+                    className="min-h-[38px] px-2 text-[#8f98a0] hover:text-[#f06b55] hover:bg-[#1e2937] transition-colors cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              ) : (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() =>
+                    status === 'idle'
+                      ? onSetDuration(
+                          Math.min(99 * 3600 + 3599, initialSeconds + item.deltaSeconds)
+                        )
+                      : onAdjustRemaining(item.deltaSeconds)
+                  }
+                  className="min-h-[40px] px-3 py-1.5 text-xs font-medium rounded bg-[#141c26] hover:bg-[#2a475e] border border-[#2a3f5a] text-[#c7d5e0] hover:text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  {item.label}
+                </button>
+              );
+            })}
+
+            {/* "+" Button to add custom quick-add button */}
             <button
-              key={item.delta}
               type="button"
               onClick={() =>
-                status === 'idle'
-                  ? onSetDuration(Math.min(99 * 3600 + 3599, initialSeconds + item.delta))
-                  : onAdjustRemaining(item.delta)
+                quickAddFormMode === 'add' ? closeQuickAddForm() : openAddQuickAddForm()
               }
-              className="min-h-[40px] px-3 py-1.5 text-xs font-medium rounded bg-[#141c26] hover:bg-[#2a475e] border border-[#2a3f5a] text-[#c7d5e0] hover:text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              aria-expanded={quickAddFormMode === 'add'}
+              aria-label="Додати свою кнопку швидкого часу"
+              title="Додати свій час з назвою кнопки"
+              className={`min-h-[40px] min-w-[40px] px-2.5 py-1.5 rounded border flex items-center justify-center transition-colors shrink-0 cursor-pointer ${
+                quickAddFormMode === 'add'
+                  ? 'bg-[#2a475e] border-[#66c0f4] text-white'
+                  : 'bg-[#141c26] hover:bg-[#2a475e] border-[#2a3f5a] hover:border-[#66c0f4]/60 text-[#66c0f4] hover:text-white'
+              }`}
             >
-              {item.label}
+              <Plus className="w-4 h-4" />
             </button>
-          ))}
+
+            {/* Toggle Edit Mode Button */}
+            <button
+              type="button"
+              onClick={() => {
+                const next = !isEditingQuickAdd;
+                setIsEditingQuickAdd(next);
+                if (!next && quickAddFormMode === 'edit') {
+                  closeQuickAddForm();
+                }
+              }}
+              aria-pressed={isEditingQuickAdd}
+              aria-label={
+                isEditingQuickAdd
+                  ? 'Завершити редагування швидкого додавання'
+                  : 'Змінити кнопки швидкого додавання'
+              }
+              title={
+                isEditingQuickAdd
+                  ? 'Завершити редагування'
+                  : 'Змінити або видалити кнопки'
+              }
+              className={`min-h-[40px] px-2.5 py-1.5 rounded border text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                isEditingQuickAdd
+                  ? 'bg-[#2a475e] border-[#66c0f4]/70 text-white'
+                  : 'bg-[#141c26] hover:bg-[#2a475e] border-[#2a3f5a] text-[#8f98a0] hover:text-white'
+              }`}
+            >
+              {isEditingQuickAdd ? (
+                <>
+                  <Check className="w-3.5 h-3.5 text-[#8ed629]" />
+                  <span>Готово</span>
+                </>
+              ) : (
+                <Pencil className="w-3.5 h-3.5" />
+              )}
+            </button>
+          </div>
+
+          {isEditingQuickAdd && (
+            <div className="flex flex-wrap items-center justify-center gap-3 text-xs text-[#8f98a0]">
+              <span>Натисніть на кнопку, щоб змінити назву та час, або × для видалення.</span>
+              <button
+                type="button"
+                onClick={() => {
+                  closeQuickAddForm();
+                  onResetQuickAddOptions();
+                }}
+                className="text-[#66c0f4] hover:text-white underline underline-offset-2 cursor-pointer"
+              >
+                Відновити стандартні
+              </button>
+            </div>
+          )}
+
+          {/* Inline Form for Adding / Editing Quick-Add Button */}
+          {quickAddFormMode !== 'closed' && (
+            <form
+              onSubmit={handleSaveQuickAdd}
+              className="rounded steam-well border border-[#2a475e] p-3.5 space-y-3"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-white">
+                  {quickAddFormMode === 'edit'
+                    ? 'Редагувати кнопку часу'
+                    : 'Нова кнопка швидкого додавання'}
+                </span>
+                <button
+                  type="button"
+                  onClick={closeQuickAddForm}
+                  aria-label="Закрити форму"
+                  className="text-[#8f98a0] hover:text-white p-1 rounded cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end">
+                <div className="sm:col-span-5">
+                  <label
+                    htmlFor="quick-add-label-input"
+                    className="block text-[11px] text-[#8f98a0] mb-1"
+                  >
+                    Назва кнопки
+                  </label>
+                  <input
+                    id="quick-add-label-input"
+                    type="text"
+                    value={qaLabel}
+                    onChange={(e) => setQaLabel(e.target.value)}
+                    maxLength={24}
+                    autoFocus
+                    placeholder="Напр. +2 хв або Перерва"
+                    className="w-full h-9 px-2.5 text-xs rounded bg-[#0e141b] border border-[#2a3f5a] text-[#f3f4f6] placeholder:text-[#5c6874] focus:outline-none focus:border-[#66c0f4]"
+                  />
+                </div>
+
+                <div className="sm:col-span-7 grid grid-cols-3 gap-2">
+                  <div>
+                    <label
+                      htmlFor="quick-add-hours"
+                      className="block text-[11px] text-[#8f98a0] mb-1"
+                    >
+                      Години
+                    </label>
+                    <input
+                      id="quick-add-hours"
+                      type="number"
+                      min={0}
+                      max={99}
+                      value={qaHours}
+                      onChange={(e) => setQaHours(parseInt(e.target.value, 10) || 0)}
+                      className="w-full h-9 px-2 text-center font-mono text-xs rounded bg-[#0e141b] border border-[#2a3f5a] text-white focus:outline-none focus:border-[#66c0f4]"
+                    />
+                  </div>
+                  <div>
+                    <label
+                      htmlFor="quick-add-minutes"
+                      className="block text-[11px] text-[#8f98a0] mb-1"
+                    >
+                      Хвилини
+                    </label>
+                    <input
+                      id="quick-add-minutes"
+                      type="number"
+                      min={0}
+                      max={59}
+                      value={qaMinutes}
+                      onChange={(e) => setQaMinutes(parseInt(e.target.value, 10) || 0)}
+                      className="w-full h-9 px-2 text-center font-mono text-xs rounded bg-[#0e141b] border border-[#2a3f5a] text-white focus:outline-none focus:border-[#66c0f4]"
+                    />
+                  </div>
+                  <div>
+                    <label
+                      htmlFor="quick-add-seconds"
+                      className="block text-[11px] text-[#8f98a0] mb-1"
+                    >
+                      Секунди
+                    </label>
+                    <input
+                      id="quick-add-seconds"
+                      type="number"
+                      min={0}
+                      max={59}
+                      value={qaSeconds}
+                      onChange={(e) => setQaSeconds(parseInt(e.target.value, 10) || 0)}
+                      className="w-full h-9 px-2 text-center font-mono text-xs rounded bg-[#0e141b] border border-[#2a3f5a] text-white focus:outline-none focus:border-[#66c0f4]"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {qaError && (
+                <p className="text-xs text-[#f06b55]" role="alert">
+                  {qaError}
+                </p>
+              )}
+
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                <div>
+                  {quickAddFormMode === 'edit' && editingQuickAddId && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onDeleteQuickAddOption(editingQuickAddId);
+                        closeQuickAddForm();
+                      }}
+                      className="min-h-[34px] px-3 py-1 rounded bg-[#2b1a1d] hover:bg-[#3d2226] border border-[#cd412b]/40 text-[#f06b55] text-xs font-medium flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>Видалити</span>
+                    </button>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={closeQuickAddForm}
+                    className="min-h-[34px] px-3 py-1 rounded bg-[#1e252e] hover:bg-[#27303c] text-xs text-[#c7d5e0] cursor-pointer"
+                  >
+                    Скасувати
+                  </button>
+                  <button
+                    type="submit"
+                    className="min-h-[34px] px-4 py-1 rounded bg-gradient-to-b from-[#75b022] to-[#588a1b] hover:from-[#8ed629] hover:to-[#6aa621] text-[#e5f8c8] hover:text-white text-xs font-medium border border-[#8ed629]/40 cursor-pointer"
+                  >
+                    {quickAddFormMode === 'edit' ? 'Зберегти зміни' : 'Додати кнопку'}
+                  </button>
+                </div>
+              </div>
+            </form>
+          )}
         </div>
 
         {/* Steam Launch Green & Steel Blue Action Buttons */}
