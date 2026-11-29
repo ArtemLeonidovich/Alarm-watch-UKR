@@ -1,36 +1,9 @@
 import { memo } from 'react';
-import {
-  Check,
-  GitBranch,
-  RefreshCw,
-  RotateCcw,
-  SlidersHorizontal,
-} from 'lucide-react';
+import { Check, RefreshCw, RotateCcw } from 'lucide-react';
 import {
   GitHubUpdateCheckResult,
   incrementAppVersion,
 } from '../utils/githubUpdate';
-
-interface InterfaceSettingsCardProps {
-  uiScale: number;
-  uiTransparency: number;
-  onChangeScale: (scale: number) => void;
-  onChangeTransparency: (transparency: number) => void;
-  onResetAppearance: () => void;
-  // Update Props
-  appVersion: string;
-  autoUpdateEnabled: boolean;
-  installedSha: string;
-  isCheckingUpdate: boolean;
-  isUpdatingApp: boolean;
-  updateCheckResult: GitHubUpdateCheckResult | null;
-  updateStatusMessage: string | null;
-  updateError: string | null;
-  hasUpdateAvailable: boolean;
-  onToggleAutoUpdate: (enabled: boolean) => void;
-  onCheckForUpdates: () => Promise<void>;
-  onApplyUpdate: () => Promise<void>;
-}
 
 const SCALE_PRESETS = [80, 90, 100, 110, 125];
 const TRANSPARENCY_PRESETS = [0, 20, 45, 70];
@@ -48,54 +21,25 @@ function formatCommitDate(iso: string): string {
   }).format(d);
 }
 
-export const InterfaceSettingsCard = memo(function InterfaceSettingsCard({
+export interface AppearanceSettingsBodyProps {
+  uiScale: number;
+  uiTransparency: number;
+  onChangeScale: (scale: number) => void;
+  onChangeTransparency: (transparency: number) => void;
+  onResetAppearance: () => void;
+}
+
+export const AppearanceSettingsBody = memo(function AppearanceSettingsBody({
   uiScale,
   uiTransparency,
   onChangeScale,
   onChangeTransparency,
   onResetAppearance,
-  appVersion,
-  autoUpdateEnabled,
-  installedSha,
-  isCheckingUpdate,
-  isUpdatingApp,
-  updateCheckResult,
-  updateStatusMessage,
-  updateError,
-  hasUpdateAvailable,
-  onToggleAutoUpdate,
-  onCheckForUpdates,
-  onApplyUpdate,
-}: InterfaceSettingsCardProps) {
+}: AppearanceSettingsBodyProps) {
   const isModified = uiScale !== 100 || uiTransparency !== 0;
-  const nextVersion = incrementAppVersion(appVersion);
 
   return (
-    <section
-      id="appearance-section"
-      aria-label="Налаштування інтерфейсу та оновлення"
-      className="rounded-md steam-panel border border-[#2a3f5a] p-5 sm:p-6 shadow-lg shadow-black/25"
-    >
-      {/* Scaling & Transparency Header */}
-      <div className="flex items-center justify-between gap-4 pb-3.5 mb-4 border-b border-[#2a3f5a]/80">
-        <div className="flex items-center gap-2.5 min-w-0">
-          <SlidersHorizontal className="w-5 h-5 text-[#66c0f4] shrink-0" />
-          <h2 className="font-display text-base font-semibold tracking-tight text-[#f3f4f6] truncate">
-            Налаштування інтерфейсу
-          </h2>
-        </div>
-        {isModified && (
-          <button
-            type="button"
-            onClick={onResetAppearance}
-            className="min-h-[34px] px-2.5 py-1 text-xs font-medium rounded bg-[#2a475e]/70 hover:bg-[#2a475e] text-[#66c0f4] hover:text-white flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <RotateCcw className="w-3.5 h-3.5" />
-            <span>Скинути</span>
-          </button>
-        )}
-      </div>
-
+    <div className="space-y-4">
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
         {/* UI Scaling Control */}
         <div className="rounded steam-well border border-[#233346] p-4 flex flex-col justify-between gap-3">
@@ -186,119 +130,157 @@ export const InterfaceSettingsCard = memo(function InterfaceSettingsCard({
         </div>
       </div>
 
-      {/* App Update & Auto-Update Section */}
-      <div
-        id="updates-section"
-        className="mt-6 pt-5 border-t border-[#2a3f5a]/80 space-y-4"
-      >
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <GitBranch className="w-4 h-4 text-[#66c0f4] shrink-0" />
-            <h3 className="font-display text-sm font-semibold text-[#f3f4f6]">
-              Оновлення програми
-            </h3>
-          </div>
-          <span className="text-xs text-[#8f98a0] font-mono tabular-nums">
-            Версія {appVersion}{installedSha ? ` · ${installedSha.slice(0, 7)}` : ''}
-          </span>
-        </div>
-
-        {/* Auto-update Checkbox */}
-        <label className="flex items-center justify-between gap-3 rounded steam-well border border-[#233346] hover:border-[#35506d] px-4 py-3 cursor-pointer transition-colors">
-          <div className="min-w-0">
-            <p className="text-sm font-medium text-[#f3f4f6]">
-              Автоматичне оновлення
-            </p>
-            <p className="text-xs text-[#8f98a0] mt-0.5">
-              Перевіряти оновлення при запуску програми й автоматично встановлювати нову версію
-            </p>
-          </div>
-          <span
-            className={`w-5 h-5 rounded border flex items-center justify-center shrink-0 transition-colors ${
-              autoUpdateEnabled
-                ? 'bg-[#1a9fff] border-[#66c0f4] text-white'
-                : 'bg-[#0e141b] border-[#3d546e] text-transparent'
-            }`}
-          >
-            <Check className="w-3.5 h-3.5" />
-          </span>
-          <input
-            type="checkbox"
-            checked={autoUpdateEnabled}
-            onChange={(e) => onToggleAutoUpdate(e.target.checked)}
-            className="sr-only"
-          />
-        </label>
-
-        {/* Update Status / Result (repository URL hidden) */}
-        {updateCheckResult && (
-          <div className="rounded steam-well border border-[#233346] px-4 py-3 text-xs space-y-1">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="font-medium text-[#f3f4f6]">
-                {hasUpdateAvailable
-                  ? `Доступна версія ${nextVersion}`
-                  : `Актуальна версія ${appVersion}`}
-                {updateCheckResult.releaseTag
-                  ? ` · ${updateCheckResult.releaseTag}`
-                  : ''}
-              </span>
-              <span className="font-mono tabular-nums text-[#66c0f4]">
-                {updateCheckResult.shortSha}
-                {updateCheckResult.commitDate
-                  ? ` · ${formatCommitDate(updateCheckResult.commitDate)}`
-                  : ''}
-              </span>
-            </div>
-            {updateCheckResult.commitMessage && (
-              <p className="text-[#8f98a0] truncate">
-                Зміни: {updateCheckResult.commitMessage}
-              </p>
-            )}
-          </div>
-        )}
-
-        {updateStatusMessage && (
-          <p className="text-xs text-[#8ed629]" role="status">
-            {updateStatusMessage}
-          </p>
-        )}
-
-        {updateError && (
-          <p className="text-xs text-[#f06b55]" role="alert">
-            {updateError}
-          </p>
-        )}
-
-        {/* Update Buttons */}
-        <div className="flex flex-wrap items-center justify-end gap-2.5 pt-1">
+      {isModified && (
+        <div className="flex justify-end">
           <button
             type="button"
-            disabled={isCheckingUpdate || isUpdatingApp}
-            onClick={() => void onCheckForUpdates()}
-            className="min-h-[42px] px-4 py-2 rounded bg-[#2a475e] hover:bg-[#365c7a] disabled:opacity-60 text-[#66c0f4] hover:text-white border border-[#3d6c8d]/50 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            onClick={onResetAppearance}
+            className="min-h-[34px] px-3 py-1 text-xs font-medium rounded bg-[#2a475e]/70 hover:bg-[#2a475e] text-[#66c0f4] hover:text-white flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
-            {isCheckingUpdate ? 'Перевірка...' : 'Перевірити оновлення'}
-          </button>
-
-          <button
-            type="button"
-            disabled={isUpdatingApp || isCheckingUpdate}
-            onClick={() => void onApplyUpdate()}
-            className="min-h-[42px] px-5 py-2 rounded bg-gradient-to-b from-[#75b022] to-[#588a1b] hover:from-[#8ed629] hover:to-[#6aa621] disabled:opacity-60 text-[#e5f8c8] hover:text-white border border-[#8ed629]/40 shadow-md shadow-black/25 text-xs font-medium flex items-center gap-2 transition-all whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <RefreshCw
-              className={`w-3.5 h-3.5 ${isUpdatingApp ? 'animate-spin' : ''}`}
-            />
-            <span>
-              {isUpdatingApp
-                ? 'Оновлення...'
-                : hasUpdateAvailable
-                ? 'Оновити зараз'
-                : 'Оновити програму'}
-            </span>
+            <RotateCcw className="w-3.5 h-3.5" />
+            <span>Скинути вигляд</span>
           </button>
         </div>
+      )}
+    </div>
+  );
+});
+
+export interface AppUpdateSettingsBodyProps {
+  appVersion: string;
+  autoUpdateEnabled: boolean;
+  installedSha: string;
+  isCheckingUpdate: boolean;
+  isUpdatingApp: boolean;
+  updateCheckResult: GitHubUpdateCheckResult | null;
+  updateStatusMessage: string | null;
+  updateError: string | null;
+  hasUpdateAvailable: boolean;
+  onToggleAutoUpdate: (enabled: boolean) => void;
+  onCheckForUpdates: () => Promise<void>;
+  onApplyUpdate: () => Promise<void>;
+}
+
+export const AppUpdateSettingsBody = memo(function AppUpdateSettingsBody({
+  appVersion,
+  autoUpdateEnabled,
+  installedSha,
+  isCheckingUpdate,
+  isUpdatingApp,
+  updateCheckResult,
+  updateStatusMessage,
+  updateError,
+  hasUpdateAvailable,
+  onToggleAutoUpdate,
+  onCheckForUpdates,
+  onApplyUpdate,
+}: AppUpdateSettingsBodyProps) {
+  const nextVersion = incrementAppVersion(appVersion);
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#8f98a0]">
+        <span>Поточна встановлена версія програми</span>
+        <span className="font-mono tabular-nums text-[#c7d5e0]">
+          Версія {appVersion}{installedSha ? ` · ${installedSha.slice(0, 7)}` : ''}
+        </span>
       </div>
-    </section>
+
+      {/* Auto-update Checkbox */}
+      <label className="flex items-center justify-between gap-3 rounded steam-well border border-[#233346] hover:border-[#35506d] px-4 py-3 cursor-pointer transition-colors">
+        <div className="min-w-0">
+          <p className="text-sm font-medium text-[#f3f4f6]">
+            Автоматичне оновлення
+          </p>
+          <p className="text-xs text-[#8f98a0] mt-0.5">
+            Перевіряти оновлення при запуску програми й автоматично встановлювати нову версію
+          </p>
+        </div>
+        <span
+          className={`w-5 h-5 rounded border flex items-center justify-center shrink-0 transition-colors ${
+            autoUpdateEnabled
+              ? 'bg-[#1a9fff] border-[#66c0f4] text-white'
+              : 'bg-[#0e141b] border-[#3d546e] text-transparent'
+          }`}
+        >
+          <Check className="w-3.5 h-3.5" />
+        </span>
+        <input
+          type="checkbox"
+          checked={autoUpdateEnabled}
+          onChange={(e) => onToggleAutoUpdate(e.target.checked)}
+          className="sr-only"
+        />
+      </label>
+
+      {/* Update Status / Result (repository URL hidden) */}
+      {updateCheckResult && (
+        <div className="rounded steam-well border border-[#233346] px-4 py-3 text-xs space-y-1">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="font-medium text-[#f3f4f6]">
+              {hasUpdateAvailable
+                ? `Доступна версія ${nextVersion}`
+                : `Актуальна версія ${appVersion}`}
+              {updateCheckResult.releaseTag
+                ? ` · ${updateCheckResult.releaseTag}`
+                : ''}
+            </span>
+            <span className="font-mono tabular-nums text-[#66c0f4]">
+              {updateCheckResult.shortSha}
+              {updateCheckResult.commitDate
+                ? ` · ${formatCommitDate(updateCheckResult.commitDate)}`
+                : ''}
+            </span>
+          </div>
+          {updateCheckResult.commitMessage && (
+            <p className="text-[#8f98a0] truncate">
+              Зміни: {updateCheckResult.commitMessage}
+            </p>
+          )}
+        </div>
+      )}
+
+      {updateStatusMessage && (
+        <p className="text-xs text-[#8ed629]" role="status">
+          {updateStatusMessage}
+        </p>
+      )}
+
+      {updateError && (
+        <p className="text-xs text-[#f06b55]" role="alert">
+          {updateError}
+        </p>
+      )}
+
+      {/* Update Buttons */}
+      <div className="flex flex-wrap items-center justify-end gap-2.5 pt-1">
+        <button
+          type="button"
+          disabled={isCheckingUpdate || isUpdatingApp}
+          onClick={() => void onCheckForUpdates()}
+          className="min-h-[42px] px-4 py-2 rounded bg-[#2a475e] hover:bg-[#365c7a] disabled:opacity-60 text-[#66c0f4] hover:text-white border border-[#3d6c8d]/50 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+        >
+          {isCheckingUpdate ? 'Перевірка...' : 'Перевірити оновлення'}
+        </button>
+
+        <button
+          type="button"
+          disabled={isUpdatingApp || isCheckingUpdate}
+          onClick={() => void onApplyUpdate()}
+          className="min-h-[42px] px-5 py-2 rounded bg-gradient-to-b from-[#75b022] to-[#588a1b] hover:from-[#8ed629] hover:to-[#6aa621] disabled:opacity-60 text-[#e5f8c8] hover:text-white border border-[#8ed629]/40 shadow-md shadow-black/25 text-xs font-medium flex items-center gap-2 transition-all whitespace-nowrap shrink-0 cursor-pointer"
+        >
+          <RefreshCw
+            className={`w-3.5 h-3.5 ${isUpdatingApp ? 'animate-spin' : ''}`}
+          />
+          <span>
+            {isUpdatingApp
+              ? 'Оновлення...'
+              : hasUpdateAvailable
+              ? 'Оновити зараз'
+              : 'Оновити програму'}
+          </span>
+        </button>
+      </div>
+    </div>
   );
 });

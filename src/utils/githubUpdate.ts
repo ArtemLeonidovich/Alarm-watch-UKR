@@ -1,8 +1,10 @@
+import { APP_VERSION } from '../version.ts';
+
 export const LOCKED_GITHUB_REPO_URL =
   'https://github.com/ArtemLeonidovich/Alarm-watch-UKR';
 export const LOCKED_GITHUB_REPO_SLUG = 'ArtemLeonidovich/Alarm-watch-UKR';
 export const DEFAULT_GITHUB_BRANCH = 'main';
-export const DEFAULT_APP_VERSION = '1.1.0';
+export const DEFAULT_APP_VERSION = APP_VERSION;
 
 export function normalizeAppVersion(rawVersion?: string | null): string {
   if (!rawVersion) return DEFAULT_APP_VERSION;

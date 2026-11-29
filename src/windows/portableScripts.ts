@@ -1,14 +1,20 @@
+import { APP_VERSION } from '../version.ts';
+
 export interface WindowsHostDefaults {
   autostart: boolean;
   repo: string;
   branch: string;
   autoUpdate: boolean;
+  appVersion?: string;
 }
 
 export function buildHostPs1(defaults: WindowsHostDefaults): string {
   const autostartLiteral = defaults.autostart ? '$true' : '$false';
   const autoUpdateLiteral = defaults.autoUpdate ? '$true' : '$false';
   const safeBranch = (defaults.branch || 'main').replace(/'/g, "''");
+  const safeAppVersion = /^\d+\.\d+\.\d+$/.test((defaults.appVersion || '').trim())
+    ? defaults.appVersion!.trim()
+    : APP_VERSION;
 
   return `\uFEFF$ErrorActionPreference = "Stop"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
@@ -44,7 +50,7 @@ function Step-AppVersion([string]$CurrentVersion) {
         $pat = [int]$Matches[3] + 1
         return "$maj.$min.$pat"
     }
-    return "1.1.1"
+    return "${safeAppVersion}"
 }
 
 function Get-UpdateConfig {
@@ -53,7 +59,7 @@ function Get-UpdateConfig {
         branch = '${safeBranch}'
         autoUpdate = ${autoUpdateLiteral}
         installedSha = ''
-        appVersion = '1.1.0'
+        appVersion = '${safeAppVersion}'
     }
     if (Test-Path $UpdateConfigPath) {
         try {
@@ -388,7 +394,13 @@ function Apply-GitHubUpdate([string]$RawRepo, [string]$Branch) {
             }
 
             Invoke-NpmStep $npmPath "install --legacy-peer-deps --no-audit --no-fund" $buildCacheDir $buildLogPath
-            Invoke-NpmStep $npmPath "run build" $buildCacheDir $buildLogPath
+            $prevSkipBump = $env:CHRONOMETER_SKIP_AUTO_BUMP
+            $env:CHRONOMETER_SKIP_AUTO_BUMP = "1"
+            try {
+                Invoke-NpmStep $npmPath "run build" $buildCacheDir $buildLogPath
+            } finally {
+                $env:CHRONOMETER_SKIP_AUTO_BUMP = $prevSkipBump
+            }
 
             $builtDist = Join-Path $buildCacheDir "dist"
             if (-not (Test-Path (Join-Path $builtDist "index.html"))) {
@@ -412,7 +424,7 @@ function Apply-GitHubUpdate([string]$RawRepo, [string]$Branch) {
         $cfg = Get-UpdateConfig
         $prevSha = [string]$cfg.installedSha
         $nextVersion = [string]$cfg.appVersion
-        if ([string]::IsNullOrWhiteSpace($nextVersion)) { $nextVersion = "1.1.0" }
+        if ([string]::IsNullOrWhiteSpace($nextVersion)) { $nextVersion = "${safeAppVersion}" }
         if ($prevSha -ne $check.latestSha) {
             $nextVersion = Step-AppVersion $nextVersion
         }

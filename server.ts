@@ -12,6 +12,10 @@ import {
 import { LOCKED_GITHUB_REPO_SLUG } from './src/utils/githubUpdate.ts';
 import { buildChronometerExe } from './src/windows/peLauncherBuilder.ts';
 import {
+  readPackageVersion,
+  syncAppVersion,
+} from './scripts/syncVersion.ts';
+import {
   buildHostPs1,
   buildReadmeUa,
 } from './src/windows/portableScripts.ts';
@@ -47,6 +51,9 @@ async function ensureDistBuilt(): Promise<string> {
 }
 
 async function startServer() {
+  if (process.env.NODE_ENV !== 'production') {
+    syncAppVersion(__dirname);
+  }
   const app = express();
   app.use(express.json({ limit: '10mb' }));
 
@@ -93,7 +100,7 @@ async function startServer() {
       branch: process.env.GITHUB_BRANCH ?? 'main',
       autoUpdate: false,
       installedSha: '',
-      appVersion: '1.1.0',
+      appVersion: readPackageVersion(__dirname),
     });
   });
 
@@ -235,6 +242,7 @@ async function startServer() {
           repo,
           branch,
           autoUpdate,
+          appVersion: readPackageVersion(__dirname),
         })
       );
       zip.file('Chronometer/README-UA.txt', buildReadmeUa());

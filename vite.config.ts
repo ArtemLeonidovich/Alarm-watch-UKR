@@ -3,8 +3,11 @@ import react from '@vitejs/plugin-react';
 import fs from 'fs';
 import path from 'path';
 import {defineConfig} from 'vite';
+import {syncAppVersion} from './scripts/syncVersion';
 
 export default defineConfig(() => {
+  syncAppVersion(__dirname);
+
   return {
     plugins: [
       react(),

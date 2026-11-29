@@ -120,79 +120,88 @@ export const LiveClockCard = memo(function LiveClockCard({
         </div>
       </div>
 
-      <div className="flex items-center gap-5">
-        {/* Steam-styled Dark Precision Analog Dial */}
-        <div className="relative w-24 h-24 shrink-0" aria-hidden="true">
-          <svg viewBox="0 0 120 120" className="w-full h-full">
-            <circle
-              cx="60"
-              cy="60"
-              r="56"
-              fill="#0e141b"
-              stroke="#2a475e"
-              strokeWidth="2"
-            />
-            {DIAL_HOUR_TICKS.map((tick) => (
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-5">
+        <div className="flex items-center gap-5 min-w-0">
+          {/* Steam-styled Dark Precision Analog Dial */}
+          <div className="relative w-20 h-20 sm:w-24 sm:h-24 shrink-0" aria-hidden="true">
+            <svg viewBox="0 0 120 120" className="w-full h-full">
+              <circle
+                cx="60"
+                cy="60"
+                r="56"
+                fill="#0e141b"
+                stroke="#2a475e"
+                strokeWidth="2"
+              />
+              {DIAL_HOUR_TICKS.map((tick) => (
+                <line
+                  key={tick.key}
+                  x1={tick.x1}
+                  y1={tick.y1}
+                  x2={tick.x2}
+                  y2={tick.y2}
+                  stroke={tick.isQuarter ? '#66c0f4' : '#3d546e'}
+                  strokeWidth={tick.isQuarter ? 2 : 1.2}
+                  strokeLinecap="round"
+                />
+              ))}
+              {/* Hour hand */}
               <line
-                key={tick.key}
-                x1={tick.x1}
-                y1={tick.y1}
-                x2={tick.x2}
-                y2={tick.y2}
-                stroke={tick.isQuarter ? '#66c0f4' : '#3d546e'}
-                strokeWidth={tick.isQuarter ? 2 : 1.2}
+                x1="60"
+                y1="60"
+                x2={60 + 28 * Math.sin((hourAngle * Math.PI) / 180)}
+                y2={60 - 28 * Math.cos((hourAngle * Math.PI) / 180)}
+                stroke="#f3f4f6"
+                strokeWidth="3.5"
                 strokeLinecap="round"
               />
-            ))}
-            {/* Hour hand */}
-            <line
-              x1="60"
-              y1="60"
-              x2={60 + 28 * Math.sin((hourAngle * Math.PI) / 180)}
-              y2={60 - 28 * Math.cos((hourAngle * Math.PI) / 180)}
-              stroke="#f3f4f6"
-              strokeWidth="3.5"
-              strokeLinecap="round"
-            />
-            {/* Minute hand */}
-            <line
-              x1="60"
-              y1="60"
-              x2={60 + 40 * Math.sin((minuteAngle * Math.PI) / 180)}
-              y2={60 - 40 * Math.cos((minuteAngle * Math.PI) / 180)}
-              stroke="#c7d5e0"
-              strokeWidth="2.4"
-              strokeLinecap="round"
-            />
-            {/* Second hand (animated at 60fps without React re-render) */}
-            <line
-              ref={secondHandRef}
-              x1="60"
-              y1="69"
-              x2="60"
-              y2="15"
-              stroke="#66c0f4"
-              strokeWidth="1.6"
-              strokeLinecap="round"
-              transform={`rotate(${seconds * 6} 60 60)`}
-            />
-            <circle cx="60" cy="60" r="3.2" fill="#66c0f4" />
-          </svg>
+              {/* Minute hand */}
+              <line
+                x1="60"
+                y1="60"
+                x2={60 + 40 * Math.sin((minuteAngle * Math.PI) / 180)}
+                y2={60 - 40 * Math.cos((minuteAngle * Math.PI) / 180)}
+                stroke="#c7d5e0"
+                strokeWidth="2.4"
+                strokeLinecap="round"
+              />
+              {/* Second hand (animated at 60fps without React re-render) */}
+              <line
+                ref={secondHandRef}
+                x1="60"
+                y1="69"
+                x2="60"
+                y2="15"
+                stroke="#66c0f4"
+                strokeWidth="1.6"
+                strokeLinecap="round"
+                transform={`rotate(${seconds * 6} 60 60)`}
+              />
+              <circle cx="60" cy="60" r="3.2" fill="#66c0f4" />
+            </svg>
+          </div>
+
+          {/* Digital Readout */}
+          <div className="min-w-0">
+            <div className="flex items-baseline gap-2">
+              <span className="font-mono text-3xl sm:text-5xl font-semibold tracking-tight tabular-nums text-white">
+                {timeString}
+              </span>
+              {!use24Hour && (
+                <span className="font-mono text-xs sm:text-sm font-medium text-[#66c0f4]">
+                  {amPm}
+                </span>
+              )}
+            </div>
+            <p className="mt-1 text-xs text-[#8f98a0] sm:hidden">
+              {formattedDate} · {TIME_ZONE_NAME}
+            </p>
+          </div>
         </div>
 
-        {/* Digital Readout + Metadata */}
-        <div className="min-w-0 flex-1">
-          <div className="flex items-baseline gap-2">
-            <span className="font-mono text-3xl sm:text-4xl font-semibold tracking-tight tabular-nums text-white">
-              {timeString}
-            </span>
-            {!use24Hour && (
-              <span className="font-mono text-xs font-medium text-[#66c0f4]">
-                {amPm}
-              </span>
-            )}
-          </div>
-          <p className="mt-1.5 text-sm text-[#c7d5e0] leading-snug">
+        {/* Date & Timezone (Desktop right column) */}
+        <div className="hidden sm:block text-right shrink-0">
+          <p className="text-sm font-medium text-[#c7d5e0] leading-snug">
             {formattedDate}
           </p>
           <p className="mt-1 text-xs text-[#8f98a0]">

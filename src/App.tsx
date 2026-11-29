@@ -2,10 +2,11 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Volume2, VolumeX } from 'lucide-react';
 import { CountdownInstrument } from './components/CountdownInstrument';
 import { AssistantClientAction } from './components/GeminiVoiceAssistantBar';
-import { InterfaceSettingsCard } from './components/InterfaceSettingsCard';
 import { LiveClockCard } from './components/LiveClockCard';
-import { PresetsAndSoundPanel } from './components/PresetsAndSoundPanel';
-import { WindowsPortableCard } from './components/WindowsPortableCard';
+import {
+  SettingsDropdownId,
+  SettingsDropdownPanel,
+} from './components/SettingsDropdownPanel';
 import {
   CountdownTimerItem,
   CustomSoundMeta,
@@ -56,14 +57,23 @@ const DEFAULT_SOUND_SETTINGS: SoundSettings = {
 };
 
 type NavSection =
-  | 'timer-section'
   | 'clock-section'
+  | 'timer-section'
   | 'presets-section'
   | 'sound-section'
-  | 'appearance-section';
+  | 'settings-section';
 
 export default function App() {
-  const [activeNav, setActiveNav] = useState<NavSection>('timer-section');
+  const [activeNav, setActiveNav] = useState<NavSection>('clock-section');
+  const [openSettingsSections, setOpenSettingsSections] = useState<
+    Record<SettingsDropdownId, boolean>
+  >({
+    presets: false,
+    sound: false,
+    appearance: false,
+    updates: false,
+    windows: false,
+  });
   const [isWindowsHost, setIsWindowsHost] = useState<boolean>(false);
   const [autostartEnabled, setAutostartEnabled] = useState<boolean>(false);
   const [autostartLoading, setAutostartLoading] = useState<boolean>(false);
@@ -1378,12 +1388,26 @@ export default function App() {
     await runCheckForUpdates(false);
   }, [runCheckForUpdates]);
 
+  const handleToggleSettingsSection = useCallback((id: SettingsDropdownId) => {
+    setOpenSettingsSections((prev) => ({
+      ...prev,
+      [id]: !prev[id],
+    }));
+  }, []);
+
   const handleNavClick = (sectionId: NavSection) => {
     setActiveNav(sectionId);
-    const target = document.getElementById(sectionId);
-    if (target) {
-      target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    if (sectionId === 'presets-section') {
+      setOpenSettingsSections((prev) => ({ ...prev, presets: true }));
+    } else if (sectionId === 'sound-section') {
+      setOpenSettingsSections((prev) => ({ ...prev, sound: true }));
     }
+    window.requestAnimationFrame(() => {
+      const target = document.getElementById(sectionId);
+      if (target) {
+        target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+    });
   };
 
   const allPresets = useMemo(
@@ -1392,11 +1416,11 @@ export default function App() {
   );
 
   const navItems: { id: NavSection; label: string }[] = [
-    { id: 'timer-section', label: 'Таймер' },
     { id: 'clock-section', label: 'Годинник' },
+    { id: 'timer-section', label: 'Таймер' },
     { id: 'presets-section', label: 'Інтервали' },
     { id: 'sound-section', label: 'Сповіщення' },
-    { id: 'appearance-section', label: 'Налаштування' },
+    { id: 'settings-section', label: 'Налаштування' },
   ];
 
   return (
@@ -1406,13 +1430,13 @@ export default function App() {
         style={{ backgroundColor: 'rgba(23, 26, 33, var(--steam-panel-alpha))' }}
         className="backdrop-blur-md border-b border-[#2a3f5a]/70 sticky top-0 z-30"
       >
-        <div className="max-w-6xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-8">
+        <div className="max-w-4xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-8">
           {/* Zone 1: Brand Wordmark */}
           <a
-            href="#timer-section"
+            href="#clock-section"
             onClick={(e) => {
               e.preventDefault();
-              handleNavClick('timer-section');
+              handleNavClick('clock-section');
             }}
             className="flex items-center gap-2.5 font-display text-lg font-bold tracking-wide text-[#f3f4f6] hover:text-white whitespace-nowrap shrink-0"
           >
@@ -1489,96 +1513,86 @@ export default function App() {
       </header>
 
       {/* Main Steam Client Workspace */}
-      <main className="max-w-6xl mx-auto px-4 sm:px-6 py-6 sm:py-8">
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-          {/* Primary Column: Countdown Timer + Interface Settings + Windows Portable App */}
-          <div className="lg:col-span-7 flex flex-col gap-5">
-            <CountdownInstrument
-              timers={timers}
-              activeTimerId={activeTimer.id}
-              slideDirection={slideDirection}
-              use24Hour={use24Hour}
-              soundEnabled={soundSettings.enabled && soundSettings.volume > 0}
-              quickAddOptions={quickAddOptions}
-              onSelectTimer={handleSelectTimer}
-              onAddTimer={handleAddTimer}
-              onDeleteTimer={handleDeleteTimer}
-              onLabelChange={handleLabelChange}
-              onSetDuration={handleSetDuration}
-              onAdjustRemaining={handleAdjustRemaining}
-              onStart={handleStart}
-              onPause={handlePause}
-              onResume={handleResume}
-              onReset={handleReset}
-              onStopAlarm={handleStopAlarm}
-              onRestartAfterComplete={handleRestartAfterComplete}
-              onExecuteAssistantActions={handleExecuteAssistantActions}
-              onAddQuickAddOption={handleAddQuickAddOption}
-              onUpdateQuickAddOption={handleUpdateQuickAddOption}
-              onDeleteQuickAddOption={handleDeleteQuickAddOption}
-              onResetQuickAddOptions={handleResetQuickAddOptions}
-            />
-            <InterfaceSettingsCard
-              uiScale={uiScale}
-              uiTransparency={uiTransparency}
-              onChangeScale={setUiScale}
-              onChangeTransparency={setUiTransparency}
-              onResetAppearance={handleResetAppearance}
-              appVersion={appVersion}
-              autoUpdateEnabled={autoUpdateEnabled}
-              installedSha={installedSha}
-              isCheckingUpdate={isCheckingUpdate}
-              isUpdatingApp={isUpdatingApp}
-              updateCheckResult={updateCheckResult}
-              updateStatusMessage={updateStatusMessage}
-              updateError={updateError}
-              hasUpdateAvailable={Boolean(
-                updateCheckResult &&
-                  installedSha &&
-                  updateCheckResult.latestSha !== installedSha
-              )}
-              onToggleAutoUpdate={handleToggleAutoUpdate}
-              onCheckForUpdates={handleCheckForUpdatesClick}
-              onApplyUpdate={handleApplyUpdate}
-            />
-            <WindowsPortableCard
-              isWindowsHost={isWindowsHost}
-              autostartEnabled={autostartEnabled}
-              autostartLoading={autostartLoading}
-              githubRepo={LOCKED_GITHUB_REPO_SLUG}
-              githubBranch={githubBranch}
-              autoUpdateEnabled={autoUpdateEnabled}
-              onToggleLiveAutostart={handleToggleLiveAutostart}
-            />
-          </div>
+      <main className="max-w-4xl mx-auto px-4 sm:px-6 py-6 sm:py-8 flex flex-col gap-5">
+        <LiveClockCard
+          use24Hour={use24Hour}
+          onToggle24Hour={handleToggle24Hour}
+        />
 
-          {/* Secondary Column: Live Clock + Presets Library & Audio Alerts */}
-          <div className="lg:col-span-5 flex flex-col gap-5">
-            <LiveClockCard
-              use24Hour={use24Hour}
-              onToggle24Hour={handleToggle24Hour}
-            />
-            <PresetsAndSoundPanel
-              presets={allPresets}
-              activeDurationSeconds={activeTimer.initialSeconds}
-              isTimerRunning={
-                activeTimer.status === 'running' || activeTimer.status === 'paused'
-              }
-              soundSettings={soundSettings}
-              customSoundMeta={customSoundMeta}
-              previewingPresetId={previewingPresetId}
-              notificationPermission={notificationPermission}
-              onSelectPreset={handleSelectPreset}
-              onAddCustomPreset={handleAddCustomPreset}
-              onDeleteCustomPreset={handleDeleteCustomPreset}
-              onUpdateSoundSettings={handleUpdateSoundSettings}
-              onToggleTestSound={handleToggleTestSound}
-              onUploadCustomMp3={handleUploadCustomMp3}
-              onDeleteCustomMp3={handleDeleteCustomMp3}
-              onRequestNotifications={handleRequestNotifications}
-            />
-          </div>
-        </div>
+        <CountdownInstrument
+          timers={timers}
+          activeTimerId={activeTimer.id}
+          slideDirection={slideDirection}
+          use24Hour={use24Hour}
+          soundEnabled={soundSettings.enabled && soundSettings.volume > 0}
+          quickAddOptions={quickAddOptions}
+          onSelectTimer={handleSelectTimer}
+          onAddTimer={handleAddTimer}
+          onDeleteTimer={handleDeleteTimer}
+          onLabelChange={handleLabelChange}
+          onSetDuration={handleSetDuration}
+          onAdjustRemaining={handleAdjustRemaining}
+          onStart={handleStart}
+          onPause={handlePause}
+          onResume={handleResume}
+          onReset={handleReset}
+          onStopAlarm={handleStopAlarm}
+          onRestartAfterComplete={handleRestartAfterComplete}
+          onExecuteAssistantActions={handleExecuteAssistantActions}
+          onAddQuickAddOption={handleAddQuickAddOption}
+          onUpdateQuickAddOption={handleUpdateQuickAddOption}
+          onDeleteQuickAddOption={handleDeleteQuickAddOption}
+          onResetQuickAddOptions={handleResetQuickAddOptions}
+        />
+
+        <SettingsDropdownPanel
+          openSections={openSettingsSections}
+          onToggleSection={handleToggleSettingsSection}
+          presets={allPresets}
+          activeDurationSeconds={activeTimer.initialSeconds}
+          isTimerRunning={
+            activeTimer.status === 'running' || activeTimer.status === 'paused'
+          }
+          onSelectPreset={handleSelectPreset}
+          onAddCustomPreset={handleAddCustomPreset}
+          onDeleteCustomPreset={handleDeleteCustomPreset}
+          soundSettings={soundSettings}
+          customSoundMeta={customSoundMeta}
+          previewingPresetId={previewingPresetId}
+          notificationPermission={notificationPermission}
+          onUpdateSoundSettings={handleUpdateSoundSettings}
+          onToggleTestSound={handleToggleTestSound}
+          onUploadCustomMp3={handleUploadCustomMp3}
+          onDeleteCustomMp3={handleDeleteCustomMp3}
+          onRequestNotifications={handleRequestNotifications}
+          uiScale={uiScale}
+          uiTransparency={uiTransparency}
+          onChangeScale={setUiScale}
+          onChangeTransparency={setUiTransparency}
+          onResetAppearance={handleResetAppearance}
+          appVersion={appVersion}
+          autoUpdateEnabled={autoUpdateEnabled}
+          installedSha={installedSha}
+          isCheckingUpdate={isCheckingUpdate}
+          isUpdatingApp={isUpdatingApp}
+          updateCheckResult={updateCheckResult}
+          updateStatusMessage={updateStatusMessage}
+          updateError={updateError}
+          hasUpdateAvailable={Boolean(
+            updateCheckResult &&
+              installedSha &&
+              updateCheckResult.latestSha !== installedSha
+          )}
+          onToggleAutoUpdate={handleToggleAutoUpdate}
+          onCheckForUpdates={handleCheckForUpdatesClick}
+          onApplyUpdate={handleApplyUpdate}
+          isWindowsHost={isWindowsHost}
+          autostartEnabled={autostartEnabled}
+          autostartLoading={autostartLoading}
+          githubRepo={LOCKED_GITHUB_REPO_SLUG}
+          githubBranch={githubBranch}
+          onToggleLiveAutostart={handleToggleLiveAutostart}
+        />
       </main>
     </div>
   );
