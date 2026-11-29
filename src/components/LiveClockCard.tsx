@@ -54,7 +54,7 @@ export function LiveClockCard({ use24Hour, onToggle24Hour }: LiveClockCardProps)
     <section
       id="clock-section"
       aria-label="Поточний час"
-      className="rounded-md bg-gradient-to-b from-[#1e2938] to-[#17202b] border border-[#2a3f5a] p-5 shadow-lg shadow-black/25"
+      className="rounded-md steam-panel border border-[#2a3f5a] p-5 shadow-lg shadow-black/25"
     >
       <div className="flex items-center justify-between gap-4 pb-3.5 mb-4 border-b border-[#2a3f5a]/80">
         <h2 className="font-display text-base font-semibold tracking-tight text-[#f3f4f6]">

@@ -1,5 +1,10 @@
-import { BellRing, Minus, Pause, Play, Plus, RotateCcw, VolumeX } from 'lucide-react';
+import { useState } from 'react';
+import { BellRing, Mic, Minus, Pause, Play, Plus, RotateCcw, VolumeX } from 'lucide-react';
 import { TimerStatus, formatDuration, splitSeconds } from '../types/timer';
+import {
+  AssistantClientAction,
+  GeminiVoiceAssistantBar,
+} from './GeminiVoiceAssistantBar';
 
 interface CountdownInstrumentProps {
   status: TimerStatus;
@@ -17,6 +22,7 @@ interface CountdownInstrumentProps {
   onReset: () => void;
   onStopAlarm: () => void;
   onRestartAfterComplete: () => void;
+  onExecuteAssistantActions: (actions: AssistantClientAction[]) => void;
 }
 
 export function CountdownInstrument({
@@ -35,7 +41,11 @@ export function CountdownInstrument({
   onReset,
   onStopAlarm,
   onRestartAfterComplete,
+  onExecuteAssistantActions,
 }: CountdownInstrumentProps) {
+  const [isVoiceOpen, setIsVoiceOpen] = useState(false);
+  const [voiceTriggerNonce, setVoiceTriggerNonce] = useState(0);
+
   const remainingSeconds = Math.ceil(remainingMs / 1000);
   const displaySeconds = status === 'idle' ? initialSeconds : remainingSeconds;
   const { hours, minutes, seconds } = splitSeconds(displaySeconds);
@@ -93,7 +103,7 @@ export function CountdownInstrument({
     <section
       id="timer-section"
       aria-label="Зворотній таймер"
-      className="rounded-md bg-gradient-to-b from-[#202d3f] to-[#17202b] border border-[#2a3f5a] p-6 sm:p-7 shadow-xl shadow-black/30 flex flex-col justify-between"
+      className="rounded-md steam-panel-hero border border-[#2a3f5a] p-6 sm:p-7 shadow-xl shadow-black/30 flex flex-col justify-between"
     >
       {/* Panel Header */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-[#2a3f5a]/80">
@@ -112,21 +122,56 @@ export function CountdownInstrument({
           </p>
         </div>
 
-        <div className="sm:w-56">
-          <label htmlFor="timer-label-input" className="sr-only">
-            Назва таймера
-          </label>
-          <input
-            id="timer-label-input"
-            type="text"
-            value={timerLabel}
-            onChange={(e) => onLabelChange(e.target.value)}
-            maxLength={40}
-            placeholder="Назва сесії (напр. Рейд)"
-            className="w-full h-10 px-3 text-sm rounded bg-[#0e141b] border border-[#2a3f5a] text-[#f3f4f6] placeholder:text-[#5c6874] focus:outline-none focus:border-[#66c0f4] transition-colors"
-          />
+        <div className="flex flex-wrap sm:flex-nowrap items-center gap-2.5">
+          <div className="flex-1 sm:w-48">
+            <label htmlFor="timer-label-input" className="sr-only">
+              Назва таймера
+            </label>
+            <input
+              id="timer-label-input"
+              type="text"
+              value={timerLabel}
+              onChange={(e) => onLabelChange(e.target.value)}
+              maxLength={40}
+              placeholder="Назва сесії (напр. Рейд)"
+              className="w-full h-10 px-3 text-sm rounded bg-[#0e141b] border border-[#2a3f5a] text-[#f3f4f6] placeholder:text-[#5c6874] focus:outline-none focus:border-[#66c0f4] transition-colors"
+            />
+          </div>
+
+          <button
+            type="button"
+            onClick={() => {
+              if (!isVoiceOpen) {
+                setIsVoiceOpen(true);
+                setVoiceTriggerNonce((n) => n + 1);
+              } else {
+                setVoiceTriggerNonce((n) => n + 1);
+              }
+            }}
+            aria-expanded={isVoiceOpen}
+            title="Голосовий помічник Gemini"
+            className={`min-h-[40px] px-3.5 py-2 rounded text-xs font-medium border flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              isVoiceOpen
+                ? 'bg-[#2a475e] border-[#66c0f4]/70 text-white'
+                : 'bg-[#141c26] hover:bg-[#2a475e] border-[#2a3f5a] hover:border-[#66c0f4]/50 text-[#66c0f4] hover:text-white'
+            }`}
+          >
+            <Mic className="w-4 h-4 shrink-0" />
+            <span>Голос Gemini</span>
+          </button>
         </div>
       </div>
+
+      <GeminiVoiceAssistantBar
+        isOpen={isVoiceOpen}
+        triggerRecordNonce={voiceTriggerNonce}
+        timerStatus={status}
+        initialSeconds={initialSeconds}
+        remainingSeconds={remainingSeconds}
+        timerLabel={timerLabel}
+        onExecuteActions={onExecuteAssistantActions}
+        onClose={() => setIsVoiceOpen(false)}
+      />
 
       {/* Steam Notification-Style Completion Alert */}
       {status === 'completed' && (

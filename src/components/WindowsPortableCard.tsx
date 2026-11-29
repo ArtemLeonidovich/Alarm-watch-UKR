@@ -5,6 +5,9 @@ interface WindowsPortableCardProps {
   isWindowsHost: boolean;
   autostartEnabled: boolean;
   autostartLoading: boolean;
+  githubRepo: string;
+  githubBranch: string;
+  autoUpdateEnabled: boolean;
   onToggleLiveAutostart: (enabled: boolean) => Promise<void>;
 }
 
@@ -12,6 +15,9 @@ export function WindowsPortableCard({
   isWindowsHost,
   autostartEnabled,
   autostartLoading,
+  githubRepo,
+  githubBranch,
+  autoUpdateEnabled,
   onToggleLiveAutostart,
 }: WindowsPortableCardProps) {
   const [downloadWithAutostart, setDownloadWithAutostart] = useState<boolean>(false);
@@ -22,7 +28,13 @@ export function WindowsPortableCard({
     setIsDownloading(true);
     setErrorMsg(null);
     try {
-      const url = `/api/download-windows?autostart=${downloadWithAutostart ? '1' : '0'}`;
+      const params = new URLSearchParams({
+        autostart: downloadWithAutostart ? '1' : '0',
+        autoUpdate: autoUpdateEnabled ? '1' : '0',
+        repo: githubRepo.trim(),
+        branch: githubBranch.trim() || 'main',
+      });
+      const url = `/api/download-windows?${params.toString()}`;
       const response = await fetch(url);
       if (!response.ok) {
         throw new Error('Помилка завантаження');
@@ -47,7 +59,7 @@ export function WindowsPortableCard({
     <section
       id="windows-section"
       aria-label="Програма для Windows"
-      className="rounded-md bg-gradient-to-b from-[#1e2938] to-[#17202b] border border-[#2a3f5a] p-5 sm:p-6 shadow-lg shadow-black/25"
+      className="rounded-md steam-panel border border-[#2a3f5a] p-5 sm:p-6 shadow-lg shadow-black/25"
     >
       <div className="flex items-center justify-between gap-4 pb-3.5 mb-4 border-b border-[#2a3f5a]/80">
         <div className="flex items-center gap-2.5 min-w-0">
@@ -70,7 +82,7 @@ export function WindowsPortableCard({
             таймери, інтервали та власні MP3-мелодії зберігаються на вашому ПК.
           </p>
 
-          <div className="rounded bg-[#111822] border border-[#233346] p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="rounded steam-well border border-[#233346] p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div className="flex items-start gap-3">
               <Power
                 className={`w-4 h-4 mt-0.5 shrink-0 ${
@@ -117,7 +129,7 @@ export function WindowsPortableCard({
             офлайн в окремому вікні й підтримує керування автозапуском Windows.
           </p>
 
-          <label className="flex items-center justify-between gap-3 rounded bg-[#111822] border border-[#233346] hover:border-[#35506d] px-4 py-3 cursor-pointer transition-colors">
+          <label className="flex items-center justify-between gap-3 rounded steam-well border border-[#233346] hover:border-[#35506d] px-4 py-3 cursor-pointer transition-colors">
             <div className="min-w-0">
               <p className="text-sm font-medium text-[#f3f4f6]">
                 Автоматичний запуск із Windows

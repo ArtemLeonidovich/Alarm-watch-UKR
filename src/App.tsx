@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Volume2, VolumeX } from 'lucide-react';
 import { CountdownInstrument } from './components/CountdownInstrument';
+import { AssistantClientAction } from './components/GeminiVoiceAssistantBar';
+import { InterfaceSettingsCard } from './components/InterfaceSettingsCard';
 import { LiveClockCard } from './components/LiveClockCard';
 import { PresetsAndSoundPanel } from './components/PresetsAndSoundPanel';
 import { WindowsPortableCard } from './components/WindowsPortableCard';
@@ -18,12 +20,22 @@ import {
   loadCustomAudio,
   saveCustomAudio,
 } from './utils/customAudioStorage';
+import {
+  GitHubUpdateCheckResult,
+  parseGitHubRepo,
+} from './utils/githubUpdate';
 import { soundEngine } from './utils/soundEngine';
 
 const STORAGE_KEYS = {
   use24Hour: 'chronometer_24h_v1',
   sound: 'chronometer_sound_v1',
   customPresets: 'chronometer_custom_presets_v1',
+  uiScale: 'chronometer_ui_scale_v1',
+  uiTransparency: 'chronometer_ui_transparency_v1',
+  githubRepo: 'chronometer_github_repo_v1',
+  githubBranch: 'chronometer_github_branch_v1',
+  autoUpdate: 'chronometer_auto_update_v1',
+  installedSha: 'chronometer_installed_sha_v1',
 };
 
 const DEFAULT_SOUND_SETTINGS: SoundSettings = {
@@ -38,13 +50,68 @@ type NavSection =
   | 'clock-section'
   | 'presets-section'
   | 'sound-section'
-  | 'windows-section';
+  | 'appearance-section';
 
 export default function App() {
   const [activeNav, setActiveNav] = useState<NavSection>('timer-section');
   const [isWindowsHost, setIsWindowsHost] = useState<boolean>(false);
   const [autostartEnabled, setAutostartEnabled] = useState<boolean>(false);
   const [autostartLoading, setAutostartLoading] = useState<boolean>(false);
+
+  const [uiScale, setUiScale] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem(STORAGE_KEYS.uiScale));
+      if (!Number.isNaN(saved) && saved >= 75 && saved <= 125) return saved;
+    } catch {
+      // Ignore
+    }
+    return 100;
+  });
+
+  const [uiTransparency, setUiTransparency] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem(STORAGE_KEYS.uiTransparency));
+      if (!Number.isNaN(saved) && saved >= 0 && saved <= 70) return saved;
+    } catch {
+      // Ignore
+    }
+    return 0;
+  });
+
+  const [githubRepo, setGithubRepo] = useState<string>(() => {
+    try {
+      return localStorage.getItem(STORAGE_KEYS.githubRepo) ?? '';
+    } catch {
+      return '';
+    }
+  });
+  const [githubBranch, setGithubBranch] = useState<string>(() => {
+    try {
+      return localStorage.getItem(STORAGE_KEYS.githubBranch) ?? 'main';
+    } catch {
+      return 'main';
+    }
+  });
+  const [autoUpdateEnabled, setAutoUpdateEnabled] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(STORAGE_KEYS.autoUpdate) === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const [installedSha, setInstalledSha] = useState<string>(() => {
+    try {
+      return localStorage.getItem(STORAGE_KEYS.installedSha) ?? '';
+    } catch {
+      return '';
+    }
+  });
+  const [isCheckingUpdate, setIsCheckingUpdate] = useState<boolean>(false);
+  const [isUpdatingApp, setIsUpdatingApp] = useState<boolean>(false);
+  const [updateCheckResult, setUpdateCheckResult] =
+    useState<GitHubUpdateCheckResult | null>(null);
+  const [updateStatusMessage, setUpdateStatusMessage] = useState<string | null>(null);
+  const [updateError, setUpdateError] = useState<string | null>(null);
 
   const [use24Hour, setUse24Hour] = useState<boolean>(() => {
     try {
@@ -103,16 +170,42 @@ export default function App() {
   const timerLabelRef = useRef(timerLabel);
   timerLabelRef.current = timerLabel;
 
-  // Detect if running inside the local Windows Portable Host
+  // Detect if running inside the local Windows Portable Host & load server defaults
   useEffect(() => {
     let active = true;
     fetch('/api/windows/status')
       .then((res) => (res.ok ? res.json() : null))
-      .then((data: { isWindowsHost?: boolean; autostart?: boolean } | null) => {
-        if (!active || !data) return;
-        setIsWindowsHost(Boolean(data.isWindowsHost));
-        setAutostartEnabled(Boolean(data.autostart));
-      })
+      .then(
+        (
+          data: {
+            isWindowsHost?: boolean;
+            autostart?: boolean;
+            repo?: string;
+            branch?: string;
+            autoUpdate?: boolean;
+            installedSha?: string;
+          } | null
+        ) => {
+          if (!active || !data) return;
+          setIsWindowsHost(Boolean(data.isWindowsHost));
+          setAutostartEnabled(Boolean(data.autostart));
+          if (data.repo && !localStorage.getItem(STORAGE_KEYS.githubRepo)) {
+            setGithubRepo(data.repo);
+          }
+          if (data.branch && !localStorage.getItem(STORAGE_KEYS.githubBranch)) {
+            setGithubBranch(data.branch);
+          }
+          if (
+            typeof data.autoUpdate === 'boolean' &&
+            localStorage.getItem(STORAGE_KEYS.autoUpdate) === null
+          ) {
+            setAutoUpdateEnabled(data.autoUpdate);
+          }
+          if (data.installedSha) {
+            setInstalledSha(data.installedSha);
+          }
+        }
+      )
       .catch(() => {
         // Ignore if running in static mode
       });
@@ -170,6 +263,49 @@ export default function App() {
       // Ignore
     }
   }, [customPresets]);
+
+  useEffect(() => {
+    const clampedScale = Math.max(75, Math.min(125, uiScale));
+    document.documentElement.style.fontSize = `${(16 * clampedScale) / 100}px`;
+    try {
+      localStorage.setItem(STORAGE_KEYS.uiScale, String(clampedScale));
+    } catch {
+      // Ignore
+    }
+    return () => {
+      document.documentElement.style.fontSize = '';
+    };
+  }, [uiScale]);
+
+  useEffect(() => {
+    const clamped = Math.max(0, Math.min(70, uiTransparency));
+    const panelAlpha = Math.max(0.3, 1 - clamped / 100);
+    const wellAlpha = Math.max(0.35, 1 - (clamped * 0.85) / 100);
+    document.documentElement.style.setProperty(
+      '--steam-panel-alpha',
+      panelAlpha.toFixed(2)
+    );
+    document.documentElement.style.setProperty(
+      '--steam-well-alpha',
+      wellAlpha.toFixed(2)
+    );
+    try {
+      localStorage.setItem(STORAGE_KEYS.uiTransparency, String(clamped));
+    } catch {
+      // Ignore
+    }
+  }, [uiTransparency]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEYS.githubRepo, githubRepo);
+      localStorage.setItem(STORAGE_KEYS.githubBranch, githubBranch);
+      localStorage.setItem(STORAGE_KEYS.autoUpdate, String(autoUpdateEnabled));
+      localStorage.setItem(STORAGE_KEYS.installedSha, installedSha);
+    } catch {
+      // Ignore
+    }
+  }, [githubRepo, githubBranch, autoUpdateEnabled, installedSha]);
 
   useEffect(() => {
     return () => {
@@ -421,6 +557,284 @@ export default function App() {
     }
   };
 
+  const syncWindowsUpdateConfig = useCallback(
+    async (nextRepo: string, nextBranch: string, nextAutoUpdate: boolean) => {
+      if (!isWindowsHost) return;
+      try {
+        await fetch('/api/windows/update-config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            repo: nextRepo,
+            branch: nextBranch || 'main',
+            autoUpdate: nextAutoUpdate,
+          }),
+        });
+      } catch {
+        // Ignore sync error
+      }
+    },
+    [isWindowsHost]
+  );
+
+  const handleChangeGithubRepo = (value: string) => {
+    setGithubRepo(value);
+    setUpdateError(null);
+    setUpdateStatusMessage(null);
+    const parsed = parseGitHubRepo(value);
+    if (parsed) {
+      void syncWindowsUpdateConfig(parsed, githubBranch, autoUpdateEnabled);
+    }
+  };
+
+  const handleChangeGithubBranch = (value: string) => {
+    setGithubBranch(value);
+    setUpdateError(null);
+    const parsed = parseGitHubRepo(githubRepo);
+    if (parsed) {
+      void syncWindowsUpdateConfig(parsed, value, autoUpdateEnabled);
+    }
+  };
+
+  const handleToggleAutoUpdate = (enabled: boolean) => {
+    setAutoUpdateEnabled(enabled);
+    const parsed = parseGitHubRepo(githubRepo) ?? githubRepo.trim();
+    void syncWindowsUpdateConfig(parsed, githubBranch, enabled);
+  };
+
+  const runCheckForUpdates = useCallback(
+    async (silent = false): Promise<GitHubUpdateCheckResult | null> => {
+      const parsedRepo = parseGitHubRepo(githubRepo);
+      const branch = githubBranch.trim() || 'main';
+      if (!parsedRepo) {
+        if (!silent) {
+          setUpdateError(
+            'Вкажіть коректний репозиторій GitHub (наприклад, username/chronometer).'
+          );
+          setUpdateStatusMessage(null);
+        }
+        return null;
+      }
+
+      if (!silent) {
+        setIsCheckingUpdate(true);
+        setUpdateError(null);
+        setUpdateStatusMessage(null);
+      }
+
+      try {
+        const params = new URLSearchParams({ repo: parsedRepo, branch });
+        const resp = await fetch(`/api/update/check?${params.toString()}`);
+        const data = (await resp.json()) as GitHubUpdateCheckResult & {
+          error?: string;
+        };
+        if (!resp.ok) {
+          throw new Error(data.error || 'Не вдалося перевірити оновлення на GitHub.');
+        }
+        setUpdateCheckResult(data);
+        if (!silent) {
+          if (installedSha && data.latestSha === installedSha) {
+            setUpdateStatusMessage(
+              `У вас встановлена найновіша версія (${data.shortSha}).`
+            );
+          } else {
+            setUpdateStatusMessage(
+              `Знайдено версію ${data.shortSha} у репозиторії ${data.repo}.`
+            );
+          }
+        }
+        return data;
+      } catch (err) {
+        if (!silent) {
+          setUpdateError(
+            err instanceof Error
+              ? err.message
+              : 'Помилка перевірки оновлень на GitHub.'
+          );
+        }
+        return null;
+      } finally {
+        if (!silent) {
+          setIsCheckingUpdate(false);
+        }
+      }
+    },
+    [githubRepo, githubBranch, installedSha]
+  );
+
+  const handleApplyUpdate = useCallback(async () => {
+    const parsedRepo = parseGitHubRepo(githubRepo);
+    const branch = githubBranch.trim() || 'main';
+    if (!parsedRepo) {
+      setUpdateError(
+        'Вкажіть репозиторій GitHub (наприклад, username/chronometer), щоб оновити програму.'
+      );
+      setUpdateStatusMessage(null);
+      return;
+    }
+
+    setIsUpdatingApp(true);
+    setUpdateError(null);
+    setUpdateStatusMessage(null);
+
+    try {
+      if (isWindowsHost) {
+        const resp = await fetch('/api/windows/update', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ repo: parsedRepo, branch }),
+        });
+        const data = (await resp.json()) as {
+          updated?: boolean;
+          installedSha?: string;
+          shortSha?: string;
+          error?: string;
+        };
+        if (!resp.ok || !data.updated) {
+          throw new Error(data.error || 'Не вдалося застосувати оновлення.');
+        }
+        if (data.installedSha) {
+          setInstalledSha(data.installedSha);
+        }
+        setUpdateStatusMessage(
+          `Оновлення до версії ${data.shortSha ?? ''} встановлено. Перезавантаження...`
+        );
+        window.setTimeout(() => {
+          window.location.reload();
+        }, 1200);
+      } else {
+        const checked = await runCheckForUpdates(true);
+        if (!checked) {
+          throw new Error('Не вдалося отримати інформацію про оновлення з GitHub.');
+        }
+        setInstalledSha(checked.latestSha);
+        setUpdateStatusMessage(
+          `Синхронізовано з GitHub (${checked.shortSha}). Сторінку буде оновлено.`
+        );
+        window.setTimeout(() => {
+          window.location.reload();
+        }, 1000);
+      }
+    } catch (err) {
+      setUpdateError(
+        err instanceof Error ? err.message : 'Помилка оновлення програми.'
+      );
+    } finally {
+      setIsUpdatingApp(false);
+    }
+  }, [githubRepo, githubBranch, isWindowsHost, runCheckForUpdates]);
+
+  // Automatic background GitHub update watcher when checkbox is enabled
+  useEffect(() => {
+    if (!autoUpdateEnabled) return;
+    const parsedRepo = parseGitHubRepo(githubRepo);
+    if (!parsedRepo) return;
+
+    const checkAndAutoUpdate = async () => {
+      const checked = await runCheckForUpdates(true);
+      if (!checked) return;
+      if (!installedSha) {
+        setInstalledSha(checked.latestSha);
+        return;
+      }
+      if (checked.latestSha && checked.latestSha !== installedSha) {
+        await handleApplyUpdate();
+      }
+    };
+
+    const initialTimer = window.setTimeout(() => {
+      void checkAndAutoUpdate();
+    }, 3000);
+
+    const periodicTimer = window.setInterval(() => {
+      void checkAndAutoUpdate();
+    }, 10 * 60 * 1000);
+
+    return () => {
+      window.clearTimeout(initialTimer);
+      window.clearInterval(periodicTimer);
+    };
+  }, [autoUpdateEnabled, githubRepo, installedSha, runCheckForUpdates, handleApplyUpdate]);
+
+  const handleExecuteAssistantActions = (actions: AssistantClientAction[]) => {
+    for (const action of actions) {
+      switch (action.type) {
+        case 'set_timer': {
+          const h = Math.max(0, Math.min(99, Number(action.args.hours ?? 0)));
+          const m = Math.max(0, Math.min(59, Number(action.args.minutes ?? 0)));
+          const s = Math.max(0, Math.min(59, Number(action.args.seconds ?? 0)));
+          const totalSec = Math.max(1, h * 3600 + m * 60 + s);
+          const label =
+            typeof action.args.label === 'string' ? action.args.label.trim() : '';
+          const autoStart = Boolean(action.args.autoStart);
+
+          stopAllSound();
+          if (label) {
+            setTimerLabel(label);
+          }
+          setInitialSeconds(totalSec);
+          if (autoStart) {
+            soundEngine.unlock();
+            const durationMs = totalSec * 1000;
+            endTimestampRef.current = Date.now() + durationMs;
+            setRemainingMs(durationMs);
+            setStatus('running');
+          } else {
+            endTimestampRef.current = null;
+            setRemainingMs(totalSec * 1000);
+            setStatus('idle');
+          }
+          break;
+        }
+        case 'start_timer': {
+          if (status === 'paused' && remainingMs > 0) {
+            handleResume();
+          } else if (status === 'idle' && initialSeconds > 0) {
+            handleStart();
+          } else if (status === 'completed' && initialSeconds > 0) {
+            handleRestartAfterComplete();
+          }
+          break;
+        }
+        case 'pause_timer': {
+          if (status === 'running') {
+            handlePause();
+          }
+          break;
+        }
+        case 'reset_timer': {
+          handleReset();
+          break;
+        }
+        case 'add_time': {
+          const delta = Number(action.args.seconds ?? 0);
+          if (!Number.isNaN(delta) && delta !== 0) {
+            if (status === 'idle') {
+              handleSetDuration(
+                Math.max(1, Math.min(99 * 3600 + 3599, initialSeconds + delta))
+              );
+            } else {
+              handleAdjustRemaining(delta);
+            }
+          }
+          break;
+        }
+        case 'stop_alarm': {
+          if (status === 'completed') {
+            handleStopAlarm();
+          } else {
+            stopAllSound();
+          }
+          break;
+        }
+        case 'set_sound_enabled': {
+          handleUpdateSoundSettings({ enabled: Boolean(action.args.enabled) });
+          break;
+        }
+      }
+    }
+  };
+
   const handleRequestNotifications = async () => {
     if (typeof window === 'undefined' || !('Notification' in window)) return;
     try {
@@ -446,13 +860,16 @@ export default function App() {
     { id: 'clock-section', label: 'Годинник' },
     { id: 'presets-section', label: 'Інтервали' },
     { id: 'sound-section', label: 'Сповіщення' },
-    { id: 'windows-section', label: 'Windows' },
+    { id: 'appearance-section', label: 'Налаштування' },
   ];
 
   return (
-    <div className="min-h-screen bg-[#171d25] text-[#c7d5e0]">
+    <div className="min-h-screen bg-[radial-gradient(ellipse_at_top,_#22354c_0%,_#171d25_55%,_#10151c_100%)] text-[#c7d5e0]">
       {/* Steam Desktop Client Top Bar */}
-      <header className="bg-[#171a21] border-b border-[#2a3f5a]/70 sticky top-0 z-30">
+      <header
+        style={{ backgroundColor: 'rgba(23, 26, 33, var(--steam-panel-alpha))' }}
+        className="backdrop-blur-md border-b border-[#2a3f5a]/70 sticky top-0 z-30"
+      >
         <div className="max-w-6xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-8">
           {/* Zone 1: Brand Wordmark */}
           <a
@@ -538,7 +955,7 @@ export default function App() {
       {/* Main Steam Client Workspace */}
       <main className="max-w-6xl mx-auto px-4 sm:px-6 py-6 sm:py-8">
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-          {/* Primary Column: Countdown Timer + Windows Portable App */}
+          {/* Primary Column: Countdown Timer + Interface Settings + Windows Portable App */}
           <div className="lg:col-span-7 flex flex-col gap-5">
             <CountdownInstrument
               status={status}
@@ -556,11 +973,46 @@ export default function App() {
               onReset={handleReset}
               onStopAlarm={handleStopAlarm}
               onRestartAfterComplete={handleRestartAfterComplete}
+              onExecuteAssistantActions={handleExecuteAssistantActions}
+            />
+            <InterfaceSettingsCard
+              uiScale={uiScale}
+              uiTransparency={uiTransparency}
+              onChangeScale={setUiScale}
+              onChangeTransparency={setUiTransparency}
+              onResetAppearance={() => {
+                setUiScale(100);
+                setUiTransparency(0);
+              }}
+              githubRepo={githubRepo}
+              githubBranch={githubBranch}
+              autoUpdateEnabled={autoUpdateEnabled}
+              installedSha={installedSha}
+              isCheckingUpdate={isCheckingUpdate}
+              isUpdatingApp={isUpdatingApp}
+              updateCheckResult={updateCheckResult}
+              updateStatusMessage={updateStatusMessage}
+              updateError={updateError}
+              hasUpdateAvailable={Boolean(
+                updateCheckResult &&
+                  installedSha &&
+                  updateCheckResult.latestSha !== installedSha
+              )}
+              onChangeGithubRepo={handleChangeGithubRepo}
+              onChangeGithubBranch={handleChangeGithubBranch}
+              onToggleAutoUpdate={handleToggleAutoUpdate}
+              onCheckForUpdates={async () => {
+                await runCheckForUpdates(false);
+              }}
+              onApplyUpdate={handleApplyUpdate}
             />
             <WindowsPortableCard
               isWindowsHost={isWindowsHost}
               autostartEnabled={autostartEnabled}
               autostartLoading={autostartLoading}
+              githubRepo={githubRepo}
+              githubBranch={githubBranch}
+              autoUpdateEnabled={autoUpdateEnabled}
               onToggleLiveAutostart={handleToggleLiveAutostart}
             />
           </div>

@@ -1,6 +1,6 @@
 {
   "name": "Хронометр — Годинник і таймер",
   "description": "Точний годинник та зворотній таймер зі звуковими сповіщеннями і гнучким налаштуванням часу.",
-  "requestFramePermissions": [],
-  "majorCapabilities": []
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

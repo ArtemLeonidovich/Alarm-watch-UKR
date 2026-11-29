@@ -7,12 +7,39 @@
 }
 
 @layer base {
+  :root {
+    --steam-panel-alpha: 1;
+    --steam-well-alpha: 1;
+  }
+
   html,
   body {
     font-family: var(--font-sans);
     background-color: #171d25;
     color: #c7d5e0;
   }
+}
+
+.steam-panel {
+  background: linear-gradient(
+    to bottom,
+    rgba(30, 41, 56, var(--steam-panel-alpha)),
+    rgba(23, 32, 43, var(--steam-panel-alpha))
+  );
+  backdrop-filter: blur(12px);
+}
+
+.steam-panel-hero {
+  background: linear-gradient(
+    to bottom,
+    rgba(32, 45, 63, var(--steam-panel-alpha)),
+    rgba(23, 32, 43, var(--steam-panel-alpha))
+  );
+  backdrop-filter: blur(12px);
+}
+
+.steam-well {
+  background-color: rgba(17, 24, 34, var(--steam-well-alpha));
 }
 
 /* Remove number input spinners for clean numeric fields */

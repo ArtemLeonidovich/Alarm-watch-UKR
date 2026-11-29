@@ -1,9 +1,15 @@
+import 'dotenv/config';
 import express from 'express';
 import fs from 'fs';
 import JSZip from 'jszip';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { build as viteBuild, createServer as createViteServer } from 'vite';
+import {
+  processVoiceOrTextCommand,
+  type TimerContextPayload,
+} from './src/server/geminiAssistant.ts';
+import { parseGitHubRepo } from './src/utils/githubUpdate.ts';
 import {
   buildChronometerVbs,
   buildHostPs1,
@@ -43,20 +49,162 @@ async function ensureDistBuilt(): Promise<string> {
 
 async function startServer() {
   const app = express();
-  app.use(express.json());
+  app.use(express.json({ limit: '10mb' }));
 
-  // Web preview / cloud server stub for Windows host detection
+  // Gemini Voice Assistant endpoint
+  app.post('/api/gemini/voice-assistant', async (req, res) => {
+    try {
+      const body = (req.body ?? {}) as {
+        audioBase64?: string;
+        mimeType?: string;
+        textCommand?: string;
+        speakReply?: boolean;
+        context?: TimerContextPayload;
+      };
+      const result = await processVoiceOrTextCommand({
+        audioBase64: body.audioBase64,
+        mimeType: body.mimeType,
+        textCommand: body.textCommand,
+        speakReply: body.speakReply,
+        context: body.context ?? {
+          status: 'idle',
+          initialSeconds: 300,
+          remainingSeconds: 300,
+          timerLabel: '',
+          currentTime: new Date().toLocaleTimeString('uk-UA'),
+        },
+      });
+      res.json(result);
+    } catch (err) {
+      const message =
+        err instanceof Error
+          ? err.message
+          : 'Не вдалося обробити голосову команду Gemini.';
+      const status = message.includes('GEMINI_API_KEY') ? 503 : 500;
+      res.status(status).json({ error: message });
+    }
+  });
+
+  // Web preview / cloud server status endpoint
   app.get('/api/windows/status', (_req, res) => {
     res.json({
       isWindowsHost: false,
       autostart: false,
+      repo: process.env.GITHUB_REPO ?? '',
+      branch: process.env.GITHUB_BRANCH ?? 'main',
+      autoUpdate: false,
+      installedSha: '',
     });
+  });
+
+  // Real GitHub repository update check endpoint
+  app.get('/api/update/check', async (req, res) => {
+    const rawRepo = String(req.query.repo ?? process.env.GITHUB_REPO ?? '');
+    const branch = String(req.query.branch ?? process.env.GITHUB_BRANCH ?? 'main').trim() || 'main';
+    const repo = parseGitHubRepo(rawRepo);
+
+    if (!repo) {
+      res.status(400).json({
+        error: 'Вкажіть коректний репозиторій GitHub у форматі owner/repo або посилання.',
+      });
+      return;
+    }
+
+    const headers: Record<string, string> = {
+      'User-Agent': 'Chronometer-Steam-App',
+      Accept: 'application/vnd.github+json',
+    };
+
+    try {
+      const commitResp = await fetch(
+        `https://api.github.com/repos/${repo}/commits/${encodeURIComponent(branch)}`,
+        { headers }
+      );
+
+      if (commitResp.status === 404 || commitResp.status === 422) {
+        res.status(404).json({
+          error: `Репозиторій «${repo}» або гілку «${branch}» не знайдено (або він приватний).`,
+        });
+        return;
+      }
+      if (commitResp.status === 403 || commitResp.status === 429) {
+        res.status(429).json({
+          error: 'Перевищено ліміт запитів GitHub API. Спробуйте пізніше.',
+        });
+        return;
+      }
+      if (!commitResp.ok) {
+        res.status(502).json({
+          error: `Помилка GitHub API (код ${commitResp.status}).`,
+        });
+        return;
+      }
+
+      const commitData = (await commitResp.json()) as {
+        sha?: string;
+        commit?: {
+          message?: string;
+          committer?: { date?: string };
+        };
+      };
+
+      let releaseTag: string | null = null;
+      let releaseUrl: string | null = null;
+      let hasPortableAsset = false;
+
+      try {
+        const relResp = await fetch(
+          `https://api.github.com/repos/${repo}/releases/latest`,
+          { headers }
+        );
+        if (relResp.ok) {
+          const relData = (await relResp.json()) as {
+            tag_name?: string;
+            html_url?: string;
+            assets?: Array<{ name?: string }>;
+          };
+          releaseTag = relData.tag_name ?? null;
+          releaseUrl = relData.html_url ?? null;
+          hasPortableAsset = Boolean(
+            relData.assets?.some((a) => a.name?.toLowerCase().endsWith('.zip'))
+          );
+        }
+      } catch {
+        // Releases are optional; commit check is sufficient
+      }
+
+      const latestSha = commitData.sha ?? '';
+      const shortSha = latestSha.slice(0, 7);
+      const commitMessage = (commitData.commit?.message ?? '').split('\n')[0].trim();
+      const commitDate = commitData.commit?.committer?.date ?? '';
+
+      res.json({
+        repo,
+        branch,
+        latestSha,
+        shortSha,
+        commitMessage,
+        commitDate,
+        releaseTag,
+        releaseUrl,
+        hasPortableAsset,
+        htmlUrl: `https://github.com/${repo}`,
+      });
+    } catch {
+      res.status(502).json({
+        error: 'Не вдалося з’єднатися з GitHub для перевірки оновлень.',
+      });
+    }
   });
 
   // Download zero-install Windows Portable ZIP
   app.get('/api/download-windows', async (req, res) => {
     try {
       const autostart = req.query.autostart === '1' || req.query.autostart === 'true';
+      const autoUpdate = req.query.autoUpdate === '1' || req.query.autoUpdate === 'true';
+      const repo = parseGitHubRepo(String(req.query.repo ?? '')) ?? '';
+      const branch = String(req.query.branch ?? 'main').trim() || 'main';
+
       const distDir = await ensureDistBuilt();
       const zip = new JSZip();
 
@@ -69,7 +217,15 @@ async function startServer() {
 
       zip.file('Chronometer/Chronometer.vbs', buildChronometerVbs());
       zip.file('Chronometer/Start-Chronometer.cmd', buildStartCmd());
-      zip.file('Chronometer/app/host.ps1', buildHostPs1(autostart));
+      zip.file(
+        'Chronometer/app/host.ps1',
+        buildHostPs1({
+          autostart,
+          repo,
+          branch,
+          autoUpdate,
+        })
+      );
       zip.file('Chronometer/README-UA.txt', buildReadmeUa());
 
       const buffer = await zip.generateAsync({

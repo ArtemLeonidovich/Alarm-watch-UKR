@@ -21,9 +21,21 @@ export function buildStartCmd(): string {
   ].join('\r\n');
 }
 
-export function buildHostPs1(defaultAutostart: boolean): string {
-  const autostartLiteral = defaultAutostart ? '$true' : '$false';
+export interface WindowsHostDefaults {
+  autostart: boolean;
+  repo: string;
+  branch: string;
+  autoUpdate: boolean;
+}
+
+export function buildHostPs1(defaults: WindowsHostDefaults): string {
+  const autostartLiteral = defaults.autostart ? '$true' : '$false';
+  const autoUpdateLiteral = defaults.autoUpdate ? '$true' : '$false';
+  const safeRepo = defaults.repo.replace(/'/g, "''");
+  const safeBranch = (defaults.branch || 'main').replace(/'/g, "''");
+
   return `\uFEFF$ErrorActionPreference = "Stop"
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 $Port = 47821
 $BaseUrl = "http://127.0.0.1:$Port/"
@@ -32,9 +44,34 @@ $RootDir = Split-Path -Parent $AppDir
 $DistDir = Join-Path $AppDir "dist"
 $VbsPath = Join-Path $RootDir "Chronometer.vbs"
 $InitFlagPath = Join-Path $AppDir "initialized.flag"
+$UpdateConfigPath = Join-Path $AppDir "update-config.json"
 $RegPath = "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run"
 $RegName = "ChronometerSteam"
 $DefaultAutostart = ${autostartLiteral}
+
+function Get-UpdateConfig {
+    $cfg = @{
+        repo = '${safeRepo}'
+        branch = '${safeBranch}'
+        autoUpdate = ${autoUpdateLiteral}
+        installedSha = ''
+    }
+    if (Test-Path $UpdateConfigPath) {
+        try {
+            $raw = Get-Content -Path $UpdateConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($null -ne $raw.repo) { $cfg.repo = [string]$raw.repo }
+            if ($null -ne $raw.branch -and -not [string]::IsNullOrWhiteSpace($raw.branch)) { $cfg.branch = [string]$raw.branch }
+            if ($null -ne $raw.autoUpdate) { $cfg.autoUpdate = [bool]$raw.autoUpdate }
+            if ($null -ne $raw.installedSha) { $cfg.installedSha = [string]$raw.installedSha }
+        } catch {}
+    }
+    return $cfg
+}
+
+function Save-UpdateConfig($cfg) {
+    $json = $cfg | ConvertTo-Json -Depth 4
+    Set-Content -Path $UpdateConfigPath -Value $json -Encoding UTF8
+}
 
 function Get-AutostartEnabled {
     try {
@@ -56,6 +93,128 @@ function Set-AutostartEnabled([bool]$Enable) {
         if (Test-Path $RegPath) {
             Remove-ItemProperty -Path $RegPath -Name $RegName -ErrorAction SilentlyContinue
         }
+    }
+}
+
+function Invoke-GitHubCheck([string]$Repo, [string]$Branch) {
+    $headers = @{
+        "User-Agent" = "Chronometer-Windows-App"
+        "Accept"     = "application/vnd.github+json"
+    }
+    $commitUrl = "https://api.github.com/repos/$Repo/commits/$Branch"
+    $commit = Invoke-RestMethod -Uri $commitUrl -Headers $headers -Method Get
+
+    $releaseTag = $null
+    $releaseUrl = $null
+    $hasPortableAsset = $false
+    $assetDownloadUrl = $null
+
+    try {
+        $relUrl = "https://api.github.com/repos/$Repo/releases/latest"
+        $rel = Invoke-RestMethod -Uri $relUrl -Headers $headers -Method Get
+        if ($null -ne $rel.tag_name) {
+            $releaseTag = [string]$rel.tag_name
+            $releaseUrl = [string]$rel.html_url
+            if ($null -ne $rel.assets) {
+                foreach ($asset in $rel.assets) {
+                    if ($asset.name -match '\\.zip$') {
+                        $hasPortableAsset = $true
+                        $assetDownloadUrl = [string]$asset.browser_download_url
+                        break
+                    }
+                }
+            }
+        }
+    } catch {}
+
+    $sha = [string]$commit.sha
+    $shortSha = if ($sha.Length -ge 7) { $sha.Substring(0, 7) } else { $sha }
+    $msg = ""
+    if ($null -ne $commit.commit.message) {
+        $msg = ([string]$commit.commit.message -split "\`n")[0].Trim()
+    }
+    $date = ""
+    if ($null -ne $commit.commit.committer.date) {
+        $date = [string]$commit.commit.committer.date
+    }
+
+    return @{
+        repo             = $Repo
+        branch           = $Branch
+        latestSha        = $sha
+        shortSha         = $shortSha
+        commitMessage    = $msg
+        commitDate       = $date
+        releaseTag       = $releaseTag
+        releaseUrl       = $releaseUrl
+        hasPortableAsset = $hasPortableAsset
+        assetDownloadUrl = $assetDownloadUrl
+        htmlUrl          = "https://github.com/$Repo"
+    }
+}
+
+function Apply-GitHubUpdate([string]$Repo, [string]$Branch) {
+    $check = Invoke-GitHubCheck $Repo $Branch
+    $downloadUrl = $check.assetDownloadUrl
+    if ([string]::IsNullOrWhiteSpace($downloadUrl)) {
+        $downloadUrl = "https://github.com/$Repo/archive/refs/heads/$Branch.zip"
+    }
+
+    $tempZip = Join-Path $env:TEMP ("chronometer-update-" + [Guid]::NewGuid().ToString("N") + ".zip")
+    $tempExtract = Join-Path $env:TEMP ("chronometer-extract-" + [Guid]::NewGuid().ToString("N"))
+
+    try {
+        $headers = @{ "User-Agent" = "Chronometer-Windows-App" }
+        Invoke-WebRequest -Uri $downloadUrl -Headers $headers -OutFile $tempZip -UseBasicParsing
+        Expand-Archive -Path $tempZip -DestinationPath $tempExtract -Force
+
+        $sourceDist = $null
+        $candidates = Get-ChildItem -Path $tempExtract -Filter "index.html" -Recurse -ErrorAction SilentlyContinue
+        foreach ($cand in $candidates) {
+            $parentDir = $cand.DirectoryName
+            if ($parentDir -match '(\\app\\dist$|\\dist$)') {
+                $sourceDist = $parentDir
+                break
+            }
+        }
+        if ($null -eq $sourceDist -and $candidates.Count -gt 0) {
+            $assetsSibling = Join-Path $candidates[0].DirectoryName "assets"
+            if (Test-Path $assetsSibling) {
+                $sourceDist = $candidates[0].DirectoryName
+            }
+        }
+
+        if ($null -eq $sourceDist) {
+            return @{
+                updated = $false
+                error   = "У репозиторії або релізі GitHub не знайдено зібраної папки dist/ з index.html."
+            }
+        }
+
+        $backupDir = Join-Path $AppDir "dist.bak"
+        if (Test-Path $backupDir) { Remove-Item -Path $backupDir -Recurse -Force }
+        if (Test-Path $DistDir) { Move-Item -Path $DistDir -Destination $backupDir -Force }
+
+        New-Item -ItemType Directory -Path $DistDir -Force | Out-Null
+        Copy-Item -Path (Join-Path $sourceDist "*") -Destination $DistDir -Recurse -Force
+
+        if (Test-Path $backupDir) { Remove-Item -Path $backupDir -Recurse -Force }
+
+        $cfg = Get-UpdateConfig
+        $cfg.repo = $Repo
+        $cfg.branch = $Branch
+        $cfg.installedSha = $check.latestSha
+        Save-UpdateConfig $cfg
+
+        return @{
+            updated      = $true
+            installedSha = $check.latestSha
+            shortSha     = $check.shortSha
+            releaseTag   = $check.releaseTag
+        }
+    } finally {
+        if (Test-Path $tempZip) { Remove-Item -Path $tempZip -Force -ErrorAction SilentlyContinue }
+        if (Test-Path $tempExtract) { Remove-Item -Path $tempExtract -Recurse -Force -ErrorAction SilentlyContinue }
     }
 }
 
@@ -94,21 +253,21 @@ function Open-AppWindow {
     }
 }
 
-# Apply initial autostart preference on very first launch if requested
+# Apply initial autostart & update config on very first launch
 if (-not (Test-Path $InitFlagPath)) {
     if ($DefaultAutostart) {
         Set-AutostartEnabled $true
     }
+    $initialCfg = Get-UpdateConfig
+    Save-UpdateConfig $initialCfg
     "initialized" | Set-Content -Path $InitFlagPath -Encoding UTF8
 }
 
-# Check if another instance is already serving on this port
 $listener = New-Object System.Net.HttpListener
 $listener.Prefixes.Add($BaseUrl)
 try {
     $listener.Start()
 } catch {
-    # Already running: just open/focus the app window and exit
     Open-AppWindow | Out-Null
     exit 0
 }
@@ -129,9 +288,16 @@ $mimeTypes = @{
     ".txt"  = "text/plain; charset=utf-8"
 }
 
-$browserProc = Open-AppWindow
+function Send-JsonResponse($response, [int]$statusCode, $data) {
+    $json = $data | ConvertTo-Json -Depth 6 -Compress
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes($json)
+    $response.StatusCode = $statusCode
+    $response.ContentType = "application/json; charset=utf-8"
+    $response.ContentLength64 = $bytes.Length
+    $response.OutputStream.Write($bytes, 0, $bytes.Length)
+}
 
-# Run HTTP loop on background runspace or non-blocking async pattern
+$browserProc = Open-AppWindow
 $asyncResult = $listener.BeginGetContext($null, $null)
 $lastHeartbeat = [DateTime]::UtcNow
 
@@ -153,34 +319,75 @@ try {
 
             try {
                 if ($rawPath -eq "/api/windows/status" -and $request.HttpMethod -eq "GET") {
-                    $enabled = Get-AutostartEnabled
-                    $json = @{
+                    $cfg = Get-UpdateConfig
+                    Send-JsonResponse $response 200 @{
                         isWindowsHost = $true
-                        autostart = $enabled
-                    } | ConvertTo-Json -Compress
-                    $bytes = [System.Text.Encoding]::UTF8.GetBytes($json)
-                    $response.StatusCode = 200
-                    $response.ContentType = "application/json; charset=utf-8"
-                    $response.ContentLength64 = $bytes.Length
-                    $response.OutputStream.Write($bytes, 0, $bytes.Length)
+                        autostart     = (Get-AutostartEnabled)
+                        repo          = $cfg.repo
+                        branch        = $cfg.branch
+                        autoUpdate    = $cfg.autoUpdate
+                        installedSha  = $cfg.installedSha
+                    }
                 }
                 elseif ($rawPath -eq "/api/windows/autostart" -and $request.HttpMethod -eq "POST") {
                     $reader = New-Object System.IO.StreamReader($request.InputStream, $request.ContentEncoding)
                     $body = $reader.ReadToEnd()
                     $reader.Close()
                     $payload = $body | ConvertFrom-Json
-                    $wantEnabled = [bool]$payload.enabled
-                    Set-AutostartEnabled $wantEnabled
-                    $actual = Get-AutostartEnabled
-                    $json = @{
+                    Set-AutostartEnabled ([bool]$payload.enabled)
+                    Send-JsonResponse $response 200 @{
                         isWindowsHost = $true
-                        autostart = $actual
-                    } | ConvertTo-Json -Compress
-                    $bytes = [System.Text.Encoding]::UTF8.GetBytes($json)
-                    $response.StatusCode = 200
-                    $response.ContentType = "application/json; charset=utf-8"
-                    $response.ContentLength64 = $bytes.Length
-                    $response.OutputStream.Write($bytes, 0, $bytes.Length)
+                        autostart     = (Get-AutostartEnabled)
+                    }
+                }
+                elseif ($rawPath -eq "/api/windows/update-config" -and $request.HttpMethod -eq "POST") {
+                    $reader = New-Object System.IO.StreamReader($request.InputStream, $request.ContentEncoding)
+                    $body = $reader.ReadToEnd()
+                    $reader.Close()
+                    $payload = $body | ConvertFrom-Json
+                    $cfg = Get-UpdateConfig
+                    if ($null -ne $payload.repo) { $cfg.repo = [string]$payload.repo }
+                    if ($null -ne $payload.branch -and -not [string]::IsNullOrWhiteSpace($payload.branch)) { $cfg.branch = [string]$payload.branch }
+                    if ($null -ne $payload.autoUpdate) { $cfg.autoUpdate = [bool]$payload.autoUpdate }
+                    Save-UpdateConfig $cfg
+                    Send-JsonResponse $response 200 $cfg
+                }
+                elseif ($rawPath -eq "/api/update/check" -and $request.HttpMethod -eq "GET") {
+                    $cfg = Get-UpdateConfig
+                    $qRepo = $request.QueryString["repo"]
+                    $qBranch = $request.QueryString["branch"]
+                    $targetRepo = if ([string]::IsNullOrWhiteSpace($qRepo)) { $cfg.repo } else { $qRepo }
+                    $targetBranch = if ([string]::IsNullOrWhiteSpace($qBranch)) { $cfg.branch } else { $qBranch }
+                    if ([string]::IsNullOrWhiteSpace($targetRepo)) {
+                        Send-JsonResponse $response 400 @{ error = "Репозиторій GitHub не вказано." }
+                    } else {
+                        try {
+                            $info = Invoke-GitHubCheck $targetRepo $targetBranch
+                            Send-JsonResponse $response 200 $info
+                        } catch {
+                            Send-JsonResponse $response 502 @{ error = "Не вдалося перевірити репозиторій на GitHub." }
+                        }
+                    }
+                }
+                elseif ($rawPath -eq "/api/windows/update" -and $request.HttpMethod -eq "POST") {
+                    $reader = New-Object System.IO.StreamReader($request.InputStream, $request.ContentEncoding)
+                    $body = $reader.ReadToEnd()
+                    $reader.Close()
+                    $payload = if ([string]::IsNullOrWhiteSpace($body)) { @{} } else { $body | ConvertFrom-Json }
+                    $cfg = Get-UpdateConfig
+                    $targetRepo = if ($null -ne $payload.repo -and -not [string]::IsNullOrWhiteSpace($payload.repo)) { [string]$payload.repo } else { $cfg.repo }
+                    $targetBranch = if ($null -ne $payload.branch -and -not [string]::IsNullOrWhiteSpace($payload.branch)) { [string]$payload.branch } else { $cfg.branch }
+                    if ([string]::IsNullOrWhiteSpace($targetRepo)) {
+                        Send-JsonResponse $response 400 @{ updated = $false; error = "Репозиторій GitHub не вказано." }
+                    } else {
+                        try {
+                            $result = Apply-GitHubUpdate $targetRepo $targetBranch
+                            $code = if ($result.updated) { 200 } else { 422 }
+                            Send-JsonResponse $response $code $result
+                        } catch {
+                            Send-JsonResponse $response 502 @{ updated = $false; error = "Помилка завантаження оновлення з GitHub." }
+                        }
+                    }
                 }
                 else {
                     $relPath = $rawPath.TrimStart('/') -replace '/', '\\'
@@ -211,7 +418,6 @@ try {
         }
 
         if ($null -ne $browserProc -and $browserProc.HasExited) {
-            # Give a brief 1.5s grace period in case a child process took over
             if (([DateTime]::UtcNow - $lastHeartbeat).TotalSeconds -gt 2) {
                 break
             }
@@ -236,8 +442,11 @@ export function buildReadmeUa(): string {
 3. Програма відкриється в окремому вікні без інсталяції та інтернету.
 
 АВТОЗАПУСК ІЗ WINDOWS:
-- Перемикач «Запускати разом із Windows» доступний безпосередньо всередині інтерфейсу програми у блоці «Програма для Windows».
+- Перемикач «Автоматичний запуск із Windows» доступний безпосередньо всередині інтерфейсу програми.
 - При ввімкненні запис додається до автозавантаження поточного користувача Windows (HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run), права адміністратора не потрібні.
-- Якщо ви перемістите папку з програмою в інше місце, просто вимкніть і знову увімкніть автозапуск у програмі, щоб оновити шлях.
+
+ОНОВЛЕННЯ З GITHUB:
+- У розділі налаштувань вкажіть свій GitHub-репозиторій (наприклад, username/chronometer) та гілку (main).
+- Увімкніть чекбокс «Автоматично оновлювати при оновленні репозиторію на GitHub» або натискайте «Оновити програму» вручну.
 `;
 }
