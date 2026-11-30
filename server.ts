@@ -96,6 +96,9 @@ async function startServer() {
     res.json({
       isWindowsHost: false,
       autostart: false,
+      alwaysOnTop: false,
+      compactMode: false,
+      hiddenToTray: false,
       repo: LOCKED_GITHUB_REPO_SLUG,
       branch: process.env.GITHUB_BRANCH ?? 'main',
       autoUpdate: false,

@@ -1,6 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Settings, Volume2, VolumeX } from 'lucide-react';
+import {
+  ArrowDownToLine,
+  Maximize2,
+  Minimize2,
+  Pin,
+  PinOff,
+  Settings,
+  Volume2,
+  VolumeX,
+} from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
+import { CompactTimerWidget } from './components/CompactTimerWidget';
 import { CountdownInstrument } from './components/CountdownInstrument';
 import { AssistantClientAction } from './components/GeminiVoiceAssistantBar';
 import { LiveClockCard } from './components/LiveClockCard';
@@ -48,6 +58,7 @@ const STORAGE_KEYS = {
   autoUpdate: 'chronometer_auto_update_v1',
   installedSha: 'chronometer_installed_sha_v1',
   appVersion: 'chronometer_app_version_v1',
+  compactCornerPos: 'chronometer_compact_pos_v1',
 };
 
 const DEFAULT_SOUND_SETTINGS: SoundSettings = {
@@ -73,6 +84,32 @@ export default function App() {
   const [isWindowsHost, setIsWindowsHost] = useState<boolean>(false);
   const [autostartEnabled, setAutostartEnabled] = useState<boolean>(false);
   const [autostartLoading, setAutostartLoading] = useState<boolean>(false);
+  const [isAlwaysOnTop, setIsAlwaysOnTop] = useState<boolean>(false);
+  const [isCompactMode, setIsCompactMode] = useState<boolean>(false);
+  const [isMinimizedToTray, setIsMinimizedToTray] = useState<boolean>(false);
+  const [compactPos, setCompactPos] = useState<{ x: number; y: number } | null>(
+    () => {
+      try {
+        const raw = localStorage.getItem(STORAGE_KEYS.compactCornerPos);
+        if (!raw) return null;
+        const parsed = JSON.parse(raw) as { x?: unknown; y?: unknown };
+        if (typeof parsed.x === 'number' && typeof parsed.y === 'number') {
+          return { x: parsed.x, y: parsed.y };
+        }
+      } catch {
+        // Ignore
+      }
+      return null;
+    }
+  );
+  const compactDragRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    originX: number;
+    originY: number;
+  } | null>(null);
+  const compactWrapperRef = useRef<HTMLDivElement | null>(null);
 
   const [uiScale, setUiScale] = useState<number>(() => {
     try {
@@ -315,6 +352,9 @@ export default function App() {
           const data = (await res.json()) as {
             isWindowsHost?: boolean;
             autostart?: boolean;
+            alwaysOnTop?: boolean;
+            compactMode?: boolean;
+            hiddenToTray?: boolean;
             repo?: string;
             branch?: string;
             autoUpdate?: boolean;
@@ -325,6 +365,12 @@ export default function App() {
             effectiveIsWindowsHost = Boolean(data.isWindowsHost);
             setIsWindowsHost(effectiveIsWindowsHost);
             setAutostartEnabled(Boolean(data.autostart));
+            if (typeof data.alwaysOnTop === 'boolean') {
+              setIsAlwaysOnTop(data.alwaysOnTop);
+            }
+            if (typeof data.compactMode === 'boolean') {
+              setIsCompactMode(data.compactMode);
+            }
 
             if (data.branch && !localStorage.getItem(STORAGE_KEYS.githubBranch)) {
               effectiveBranch = data.branch;
@@ -1420,6 +1466,169 @@ export default function App() {
     };
   }, [isSettingsMenuOpen]);
 
+  // Sync Always-on-Top / Compact state if toggled from Windows Tray menu
+  useEffect(() => {
+    if (!isWindowsHost) return;
+    const syncHostState = async () => {
+      try {
+        const res = await fetch('/api/windows/status');
+        if (!res.ok) return;
+        const data = (await res.json()) as {
+          alwaysOnTop?: boolean;
+          compactMode?: boolean;
+        } | null;
+        if (!data) return;
+        if (typeof data.alwaysOnTop === 'boolean') {
+          setIsAlwaysOnTop(data.alwaysOnTop);
+        }
+        if (typeof data.compactMode === 'boolean') {
+          setIsCompactMode(data.compactMode);
+        }
+      } catch {
+        // Ignore
+      }
+    };
+    window.addEventListener('focus', syncHostState);
+    return () => window.removeEventListener('focus', syncHostState);
+  }, [isWindowsHost]);
+
+  // Clamp draggable compact corner position on viewport resize
+  useEffect(() => {
+    if (!isCompactMode || isWindowsHost) return;
+    const clampPos = () => {
+      setCompactPos((prev) => {
+        const el = compactWrapperRef.current;
+        const w = el ? el.offsetWidth : 356;
+        const h = el ? el.offsetHeight : 230;
+        const maxX = Math.max(12, window.innerWidth - w - 12);
+        const maxY = Math.max(12, window.innerHeight - h - 12);
+        if (!prev) {
+          return { x: maxX, y: maxY };
+        }
+        return {
+          x: Math.max(12, Math.min(maxX, prev.x)),
+          y: Math.max(12, Math.min(maxY, prev.y)),
+        };
+      });
+    };
+    window.requestAnimationFrame(clampPos);
+    window.addEventListener('resize', clampPos);
+    return () => window.removeEventListener('resize', clampPos);
+  }, [isCompactMode, isWindowsHost]);
+
+  const handleToggleAlwaysOnTop = useCallback(async () => {
+    const next = !isAlwaysOnTop;
+    setIsAlwaysOnTop(next);
+    if (isWindowsHost) {
+      try {
+        const res = await fetch('/api/windows/always-on-top', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ enabled: next }),
+        });
+        if (res.ok) {
+          const data = (await res.json()) as { alwaysOnTop?: boolean };
+          if (typeof data.alwaysOnTop === 'boolean') {
+            setIsAlwaysOnTop(data.alwaysOnTop);
+          }
+        }
+      } catch {
+        // Ignore
+      }
+    }
+  }, [isAlwaysOnTop, isWindowsHost]);
+
+  const handleSetCompactMode = useCallback(
+    async (compact: boolean) => {
+      setIsSettingsMenuOpen(false);
+      setIsMinimizedToTray(false);
+      setIsCompactMode(compact);
+      if (isWindowsHost) {
+        try {
+          const res = await fetch('/api/windows/window-mode', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ compact }),
+          });
+          if (res.ok) {
+            const data = (await res.json()) as { compactMode?: boolean };
+            if (typeof data.compactMode === 'boolean') {
+              setIsCompactMode(data.compactMode);
+            }
+          }
+        } catch {
+          // Ignore
+        }
+      }
+    },
+    [isWindowsHost]
+  );
+
+  const handleMinimizeToTray = useCallback(async () => {
+    setIsSettingsMenuOpen(false);
+    if (isWindowsHost) {
+      try {
+        await fetch('/api/windows/tray', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'hide' }),
+        });
+      } catch {
+        // Ignore
+      }
+    } else {
+      setIsMinimizedToTray(true);
+    }
+  }, [isWindowsHost]);
+
+  const handleCompactPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (isWindowsHost) return;
+    const target = e.target as HTMLElement | null;
+    if (!target?.closest('[data-compact-drag-handle="true"]')) return;
+    const el = compactWrapperRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    compactDragRef.current = {
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      originX: rect.left,
+      originY: rect.top,
+    };
+    e.currentTarget.setPointerCapture(e.pointerId);
+  };
+
+  const handleCompactPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = compactDragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    const el = compactWrapperRef.current;
+    const w = el ? el.offsetWidth : 356;
+    const h = el ? el.offsetHeight : 230;
+    const maxX = Math.max(12, window.innerWidth - w - 12);
+    const maxY = Math.max(12, window.innerHeight - h - 12);
+    const nextX = Math.max(12, Math.min(maxX, drag.originX + (e.clientX - drag.startX)));
+    const nextY = Math.max(12, Math.min(maxY, drag.originY + (e.clientY - drag.startY)));
+    setCompactPos({ x: nextX, y: nextY });
+  };
+
+  const handleCompactPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = compactDragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    compactDragRef.current = null;
+    try {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch {
+      // Ignore
+    }
+    if (compactPos) {
+      try {
+        localStorage.setItem(STORAGE_KEYS.compactCornerPos, JSON.stringify(compactPos));
+      } catch {
+        // Ignore
+      }
+    }
+  };
+
   const hasUpdateAvailable = Boolean(
     updateCheckResult &&
       installedSha &&
@@ -1431,6 +1640,139 @@ export default function App() {
     [customPresets]
   );
 
+  // Web Tray Minimized Bar (for browser preview; on Windows host window hides into System Tray)
+  if (!isWindowsHost && isMinimizedToTray) {
+    const activeSecs =
+      activeTimer.status === 'idle'
+        ? activeTimer.initialSeconds
+        : Math.ceil(activeTimer.remainingMs / 1000);
+    return (
+      <div className="min-h-screen bg-[radial-gradient(ellipse_at_top,_#22354c_0%,_#171d25_55%,_#10151c_100%)] text-[#c7d5e0]">
+        <div className="fixed bottom-4 right-4 z-50 rounded-md steam-panel border border-[#2a3f5a] shadow-2xl shadow-black/70 px-3.5 py-2.5 flex items-center gap-3">
+          <svg
+            viewBox="0 0 28 28"
+            className="w-6 h-6 shrink-0"
+            aria-hidden="true"
+          >
+            <circle cx="14" cy="14" r="13" fill="#1b2838" stroke="#66c0f4" strokeWidth="1.75" />
+            <circle cx="14" cy="14" r="3.5" fill="none" stroke="#c7d5e0" strokeWidth="1.75" />
+            <line x1="14" y1="14" x2="20" y2="9" stroke="#66c0f4" strokeWidth="2" strokeLinecap="round" />
+            <circle cx="20" cy="9" r="1.8" fill="#66c0f4" />
+          </svg>
+          <div className="min-w-0">
+            <p className="text-xs font-semibold text-white truncate">
+              {activeTimer.label.trim() || 'Хронометр'}
+            </p>
+            <p
+              className={`font-mono text-xs tabular-nums ${
+                activeTimer.status === 'completed'
+                  ? 'text-[#f06b55]'
+                  : activeTimer.status === 'running'
+                  ? 'text-[#66c0f4]'
+                  : 'text-[#8f98a0]'
+              }`}
+            >
+              {formatCompactDuration(activeSecs)}
+              {activeTimer.status === 'completed' ? ' · Час вийшов' : ''}
+            </p>
+          </div>
+          {activeTimer.status === 'completed' && (
+            <button
+              type="button"
+              onClick={handleStopAlarm}
+              className="px-2.5 py-1.5 rounded bg-[#cd412b] hover:bg-[#e04b33] text-white text-xs font-semibold cursor-pointer"
+            >
+              Стоп
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => setIsMinimizedToTray(false)}
+            aria-label="Розгорнути з трею"
+            title="Розгорнути"
+            className="min-h-[32px] px-2.5 py-1.5 rounded bg-[#2a475e] hover:bg-[#365c7a] border border-[#3d6c8d]/60 text-white text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer"
+          >
+            <Maximize2 className="w-3.5 h-3.5" />
+            <span>Відкрити</span>
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  // Minimized Corner Interface Mode
+  if (isCompactMode) {
+    if (isWindowsHost) {
+      return (
+        <div className="min-h-screen bg-[#171d25] text-[#c7d5e0]">
+          <CompactTimerWidget
+            timers={timers}
+            activeTimer={activeTimer}
+            use24Hour={use24Hour}
+            soundEnabled={soundSettings.enabled && soundSettings.volume > 0}
+            isAlwaysOnTop={isAlwaysOnTop}
+            isWindowsHost={true}
+            onSelectTimer={handleSelectTimer}
+            onStart={handleStart}
+            onPause={handlePause}
+            onResume={handleResume}
+            onReset={handleReset}
+            onStopAlarm={handleStopAlarm}
+            onRestartAfterComplete={handleRestartAfterComplete}
+            onAdjustRemaining={handleAdjustRemaining}
+            onToggleSound={() =>
+              handleUpdateSoundSettings({ enabled: !soundSettings.enabled })
+            }
+            onToggleAlwaysOnTop={handleToggleAlwaysOnTop}
+            onMinimizeToTray={handleMinimizeToTray}
+            onExpandToFull={() => void handleSetCompactMode(false)}
+          />
+        </div>
+      );
+    }
+
+    return (
+      <div className="min-h-screen bg-[radial-gradient(ellipse_at_top,_#22354c_0%,_#171d25_55%,_#10151c_100%)] text-[#c7d5e0]">
+        <div
+          ref={compactWrapperRef}
+          onPointerDown={handleCompactPointerDown}
+          onPointerMove={handleCompactPointerMove}
+          onPointerUp={handleCompactPointerUp}
+          onPointerCancel={handleCompactPointerUp}
+          style={
+            compactPos
+              ? { left: `${compactPos.x}px`, top: `${compactPos.y}px` }
+              : { right: '16px', bottom: '16px' }
+          }
+          className="fixed z-50 touch-none"
+        >
+          <CompactTimerWidget
+            timers={timers}
+            activeTimer={activeTimer}
+            use24Hour={use24Hour}
+            soundEnabled={soundSettings.enabled && soundSettings.volume > 0}
+            isAlwaysOnTop={isAlwaysOnTop}
+            isWindowsHost={false}
+            onSelectTimer={handleSelectTimer}
+            onStart={handleStart}
+            onPause={handlePause}
+            onResume={handleResume}
+            onReset={handleReset}
+            onStopAlarm={handleStopAlarm}
+            onRestartAfterComplete={handleRestartAfterComplete}
+            onAdjustRemaining={handleAdjustRemaining}
+            onToggleSound={() =>
+              handleUpdateSoundSettings({ enabled: !soundSettings.enabled })
+            }
+            onToggleAlwaysOnTop={handleToggleAlwaysOnTop}
+            onMinimizeToTray={handleMinimizeToTray}
+            onExpandToFull={() => void handleSetCompactMode(false)}
+          />
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="min-h-screen bg-[radial-gradient(ellipse_at_top,_#22354c_0%,_#171d25_55%,_#10151c_100%)] text-[#c7d5e0]">
       {/* Steam Desktop Client Top Bar */}
@@ -1438,7 +1780,7 @@ export default function App() {
         style={{ backgroundColor: 'rgba(23, 26, 33, var(--steam-panel-alpha))' }}
         className="backdrop-blur-md border-b border-[#2a3f5a]/70 sticky top-0 z-40"
       >
-        <div className="max-w-4xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-6 relative">
+        <div className="max-w-[740px] mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4 relative">
           {/* Zone 1: Brand Wordmark */}
           <a
             href="#clock-section"
@@ -1462,8 +1804,8 @@ export default function App() {
             <span>Хронометр</span>
           </a>
 
-          {/* Zone 2: Sound Mute + Top-Right Settings Dropdown Icon */}
-          <div className="flex items-center gap-2.5 shrink-0">
+          {/* Zone 2: Sound + Pin + Compact + Tray + Settings Icon */}
+          <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
               onClick={() =>
@@ -1472,7 +1814,8 @@ export default function App() {
               aria-label={
                 soundSettings.enabled ? 'Вимкнути звук' : 'Увімкнути звук'
               }
-              className={`min-h-[38px] px-3.5 py-1.5 rounded text-xs font-medium flex items-center gap-2 border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              title={soundSettings.enabled ? 'Вимкнути звук' : 'Увімкнути звук'}
+              className={`min-h-[38px] px-3 py-1.5 rounded text-xs font-medium flex items-center gap-2 border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 soundSettings.enabled
                   ? 'bg-[#2a475e]/80 hover:bg-[#365c7a] border-[#3d6c8d]/60 text-[#66c0f4] hover:text-white'
                   : 'bg-[#1e252e] hover:bg-[#27303c] border-[#2e3846] text-[#8f98a0] hover:text-[#c7d5e0]'
@@ -1489,6 +1832,53 @@ export default function App() {
                   <span className="hidden sm:inline">Без звуку</span>
                 </>
               )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void handleToggleAlwaysOnTop()}
+              aria-label={
+                isAlwaysOnTop
+                  ? 'Відкріпити поверх всіх вікон'
+                  : 'Закріпити поверх всіх вікон'
+              }
+              aria-pressed={isAlwaysOnTop}
+              title={
+                isAlwaysOnTop
+                  ? 'Відкріпити поверх всіх вікон'
+                  : 'Закріпити поверх всіх вікон'
+              }
+              className={`w-[38px] h-[38px] rounded flex items-center justify-center border transition-colors shrink-0 cursor-pointer ${
+                isAlwaysOnTop
+                  ? 'bg-[#2a475e] border-[#66c0f4]/80 text-[#66c0f4]'
+                  : 'bg-[#1e252e] hover:bg-[#27303c] border-[#2e3846] text-[#c7d5e0] hover:text-white'
+              }`}
+            >
+              {isAlwaysOnTop ? (
+                <Pin className="w-4 h-4" />
+              ) : (
+                <PinOff className="w-4 h-4" />
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void handleSetCompactMode(true)}
+              aria-label="Мінімізувати інтерфейс"
+              title="Мінімізувати інтерфейс у компактне вікно"
+              className="w-[38px] h-[38px] rounded flex items-center justify-center bg-[#1e252e] hover:bg-[#27303c] border border-[#2e3846] text-[#c7d5e0] hover:text-white transition-colors shrink-0 cursor-pointer"
+            >
+              <Minimize2 className="w-4 h-4" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void handleMinimizeToTray()}
+              aria-label="Згорнути в трей"
+              title="Згорнути в трей"
+              className="w-[38px] h-[38px] rounded flex items-center justify-center bg-[#1e252e] hover:bg-[#27303c] border border-[#2e3846] text-[#c7d5e0] hover:text-white transition-colors shrink-0 cursor-pointer"
+            >
+              <ArrowDownToLine className="w-4 h-4" />
             </button>
 
             <button
@@ -1613,7 +2003,7 @@ export default function App() {
       </header>
 
       {/* Main Steam Client Workspace */}
-      <main className="max-w-4xl mx-auto px-4 sm:px-6 py-6 sm:py-8 flex flex-col gap-5">
+      <main className="max-w-[740px] mx-auto px-4 sm:px-6 py-5 sm:py-6 flex flex-col gap-5">
         <LiveClockCard
           use24Hour={use24Hour}
           onToggle24Hour={handleToggle24Hour}

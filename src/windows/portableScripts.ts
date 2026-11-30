@@ -447,6 +447,220 @@ function Apply-GitHubUpdate([string]$RawRepo, [string]$Branch) {
     }
 }
 
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+
+if (-not ("ChronometerWin32" -as [type])) {
+    Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public static class ChronometerWin32 {
+    public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct RECT {
+        public int Left;
+        public int Top;
+        public int Right;
+        public int Bottom;
+    }
+
+    [DllImport("user32.dll")]
+    public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+
+    [DllImport("user32.dll")]
+    public static extern bool IsWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    public static extern bool IsWindowVisible(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+    [DllImport("user32.dll")]
+    public static extern bool SetForegroundWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+
+    [DllImport("user32.dll")]
+    public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+
+    public static IntPtr FindChronometerWindow() {
+        IntPtr found = IntPtr.Zero;
+        EnumWindows((hWnd, lParam) => {
+            if (!IsWindowVisible(hWnd)) return true;
+            StringBuilder sb = new StringBuilder(256);
+            GetWindowText(hWnd, sb, sb.Capacity);
+            string title = sb.ToString();
+            if (!string.IsNullOrEmpty(title) && title.IndexOf("Хронометр", StringComparison.OrdinalIgnoreCase) >= 0) {
+                found = hWnd;
+                return false;
+            }
+            return true;
+        }, IntPtr.Zero);
+        return found;
+    }
+}
+"@
+}
+
+$script:AppHwnd = [IntPtr]::Zero
+$script:AlwaysOnTop = $false
+$script:CompactMode = $false
+$script:HiddenToTray = $false
+$script:ShouldExit = $false
+$script:NormalBounds = $null
+$script:CompactBounds = $null
+
+function Get-ProportionalBounds {
+    $wa = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+    $w = [Math]::Min(780, [Math]::Max(460, $wa.Width - 32))
+    $h = [Math]::Min(880, [Math]::Max(520, $wa.Height - 32))
+    $x = $wa.Left + [Math]::Max(0, [int](($wa.Width - $w) / 2))
+    $y = $wa.Top + [Math]::Max(0, [int](($wa.Height - $h) / 2))
+    return @{ X = $x; Y = $y; W = $w; H = $h }
+}
+
+function Get-CompactCornerBounds {
+    $wa = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+    $w = [Math]::Min(386, [Math]::Max(340, $wa.Width - 24))
+    $h = [Math]::Min(276, [Math]::Max(230, $wa.Height - 24))
+    $x = $wa.Right - $w - 16
+    $y = $wa.Bottom - $h - 16
+    return @{ X = $x; Y = $y; W = $w; H = $h }
+}
+
+function Get-AppWindowHandle {
+    if ($script:AppHwnd -ne [IntPtr]::Zero -and [ChronometerWin32]::IsWindow($script:AppHwnd)) {
+        return $script:AppHwnd
+    }
+    if ($null -ne $script:browserProc -and -not $script:browserProc.HasExited) {
+        try {
+            $script:browserProc.Refresh()
+            if ($script:browserProc.MainWindowHandle -ne [IntPtr]::Zero) {
+                $script:AppHwnd = $script:browserProc.MainWindowHandle
+                return $script:AppHwnd
+            }
+        } catch {}
+    }
+    $found = [ChronometerWin32]::FindChronometerWindow()
+    if ($found -ne [IntPtr]::Zero) {
+        $script:AppHwnd = $found
+    }
+    return $script:AppHwnd
+}
+
+function Apply-AlwaysOnTop([bool]$enabled) {
+    $script:AlwaysOnTop = $enabled
+    $hwnd = Get-AppWindowHandle
+    if ($hwnd -ne [IntPtr]::Zero) {
+        $insertAfter = if ($enabled) { [IntPtr](-1) } else { [IntPtr](-2) }
+        # SWP_NOMOVE (0x0002) | SWP_NOSIZE (0x0001) | SWP_NOACTIVATE (0x0010)
+        [ChronometerWin32]::SetWindowPos($hwnd, $insertAfter, 0, 0, 0, 0, 0x0013) | Out-Null
+    }
+    if ($null -ne $script:TrayPinItem) {
+        $script:TrayPinItem.Checked = $enabled
+    }
+}
+
+function Apply-CompactWindowMode([bool]$compact) {
+    $hwnd = Get-AppWindowHandle
+    $rect = New-Object ChronometerWin32+RECT
+    $hasRect = ($hwnd -ne [IntPtr]::Zero) -and ([ChronometerWin32]::GetWindowRect($hwnd, [ref]$rect))
+
+    if ($compact -and -not $script:CompactMode -and $hasRect) {
+        $script:NormalBounds = @{
+            X = $rect.Left
+            Y = $rect.Top
+            W = [Math]::Max(460, $rect.Right - $rect.Left)
+            H = [Math]::Max(520, $rect.Bottom - $rect.Top)
+        }
+    } elseif (-not $compact -and $script:CompactMode -and $hasRect) {
+        $script:CompactBounds = @{
+            X = $rect.Left
+            Y = $rect.Top
+            W = [Math]::Max(340, $rect.Right - $rect.Left)
+            H = [Math]::Max(230, $rect.Bottom - $rect.Top)
+        }
+    }
+
+    $script:CompactMode = $compact
+    if ($hwnd -eq [IntPtr]::Zero) { return }
+
+    $target = if ($compact) {
+        if ($null -ne $script:CompactBounds) { $script:CompactBounds } else { Get-CompactCornerBounds }
+    } else {
+        if ($null -ne $script:NormalBounds) { $script:NormalBounds } else { Get-ProportionalBounds }
+    }
+
+    $insertAfter = if ($script:AlwaysOnTop) { [IntPtr](-1) } else { [IntPtr](-2) }
+    # SWP_SHOWWINDOW (0x0040)
+    [ChronometerWin32]::SetWindowPos($hwnd, $insertAfter, [int]$target.X, [int]$target.Y, [int]$target.W, [int]$target.H, 0x0040) | Out-Null
+}
+
+function Hide-ToTray {
+    $hwnd = Get-AppWindowHandle
+    if ($hwnd -ne [IntPtr]::Zero) {
+        $script:HiddenToTray = $true
+        # SW_HIDE = 0
+        [ChronometerWin32]::ShowWindow($hwnd, 0) | Out-Null
+        if ($null -ne $script:NotifyIcon) {
+            try {
+                $script:NotifyIcon.ShowBalloonTip(1800, "Хронометр", "Програму згорнуто в трей. Натисніть на іконку, щоб розгорнути.", [System.Windows.Forms.ToolTipIcon]::Info)
+            } catch {}
+        }
+    }
+}
+
+function Restore-FromTray {
+    $hwnd = Get-AppWindowHandle
+    $script:HiddenToTray = $false
+    if ($hwnd -ne [IntPtr]::Zero) {
+        # SW_RESTORE = 9
+        [ChronometerWin32]::ShowWindow($hwnd, 9) | Out-Null
+        [ChronometerWin32]::SetForegroundWindow($hwnd) | Out-Null
+        if ($script:AlwaysOnTop) {
+            Apply-AlwaysOnTop $true
+        }
+    } else {
+        $script:browserProc = Open-AppWindow
+    }
+}
+
+function New-ChronometerTrayIcon {
+    $bmp = New-Object System.Drawing.Bitmap 32, 32
+    $g = [System.Drawing.Graphics]::FromImage($bmp)
+    $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+    $g.Clear([System.Drawing.Color]::Transparent)
+
+    $bgBrush = New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(255, 23, 29, 37))
+    $g.FillEllipse($bgBrush, 2, 2, 28, 28)
+
+    $ringPen = New-Object System.Drawing.Pen ([System.Drawing.Color]::FromArgb(255, 102, 192, 244)), 2.5
+    $g.DrawEllipse($ringPen, 3, 3, 26, 26)
+
+    $handPen = New-Object System.Drawing.Pen ([System.Drawing.Color]::FromArgb(255, 102, 192, 244)), 2.2
+    $handPen.StartCap = [System.Drawing.Drawing2D.LineCap]::Round
+    $handPen.EndCap = [System.Drawing.Drawing2D.LineCap]::Round
+    $g.DrawLine($handPen, 16, 16, 22, 10)
+    $g.DrawLine($handPen, 16, 16, 16, 8)
+
+    $g.Dispose()
+    $bgBrush.Dispose()
+    $ringPen.Dispose()
+    $handPen.Dispose()
+
+    $hIcon = $bmp.GetHicon()
+    $icon = [System.Drawing.Icon]::FromHandle($hIcon)
+    return $icon
+}
+
 function Find-BrowserExecutable {
     $candidates = @(
         "$env:ProgramFiles (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
@@ -467,11 +681,13 @@ function Find-BrowserExecutable {
 function Open-AppWindow {
     $browser = Find-BrowserExecutable
     $profileDir = Join-Path $env:LocalAppData "ChronometerSteam"
+    $bounds = Get-ProportionalBounds
     if ($null -ne $browser) {
         $args = @(
             "--app=$BaseUrl",
             "--user-data-dir=""$profileDir""",
-            "--window-size=1220,840",
+            "--window-size=$($bounds.W),$($bounds.H)",
+            "--window-position=$($bounds.X),$($bounds.Y)",
             "--no-first-run",
             "--no-default-browser-check"
         )
@@ -526,13 +742,60 @@ function Send-JsonResponse($response, [int]$statusCode, $data) {
     $response.OutputStream.Write($bytes, 0, $bytes.Length)
 }
 
-$browserProc = Open-AppWindow
+[System.Windows.Forms.Application]::EnableVisualStyles()
+$script:NotifyIcon = New-Object System.Windows.Forms.NotifyIcon
+$script:NotifyIcon.Icon = New-ChronometerTrayIcon
+$script:NotifyIcon.Text = "Хронометр"
+$script:NotifyIcon.Visible = $true
+
+$trayMenu = New-Object System.Windows.Forms.ContextMenuStrip
+$trayShowItem = New-Object System.Windows.Forms.ToolStripMenuItem "Показати Хронометр"
+$trayShowItem.Add_Click({ Restore-FromTray })
+
+$script:TrayPinItem = New-Object System.Windows.Forms.ToolStripMenuItem "Закріпити поверх всіх вікон"
+$script:TrayPinItem.Add_Click({ Apply-AlwaysOnTop (-not $script:AlwaysOnTop) })
+
+$trayExitItem = New-Object System.Windows.Forms.ToolStripMenuItem "Вийти"
+$trayExitItem.Add_Click({
+    $script:ShouldExit = $true
+    $hwnd = Get-AppWindowHandle
+    if ($hwnd -ne [IntPtr]::Zero -and $null -ne $script:browserProc -and -not $script:browserProc.HasExited) {
+        try { $script:browserProc.CloseMainWindow() | Out-Null } catch {}
+    }
+})
+
+$trayMenu.Items.Add($trayShowItem) | Out-Null
+$trayMenu.Items.Add($script:TrayPinItem) | Out-Null
+$trayMenu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator)) | Out-Null
+$trayMenu.Items.Add($trayExitItem) | Out-Null
+
+$script:NotifyIcon.ContextMenuStrip = $trayMenu
+$script:NotifyIcon.Add_MouseClick({
+    param($sender, $e)
+    if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Left) {
+        Restore-FromTray
+    }
+})
+
+$script:browserProc = Open-AppWindow
 $asyncResult = $listener.BeginGetContext($null, $null)
 $lastHeartbeat = [DateTime]::UtcNow
+$windowAligned = $false
 
 try {
-    while ($listener.IsListening) {
-        if ($asyncResult.AsyncWaitHandle.WaitOne(250)) {
+    while ($listener.IsListening -and -not $script:ShouldExit) {
+        [System.Windows.Forms.Application]::DoEvents()
+
+        if (-not $windowAligned) {
+            $hwnd = Get-AppWindowHandle
+            if ($hwnd -ne [IntPtr]::Zero) {
+                $bounds = Get-ProportionalBounds
+                [ChronometerWin32]::SetWindowPos($hwnd, [IntPtr](-2), [int]$bounds.X, [int]$bounds.Y, [int]$bounds.W, [int]$bounds.H, 0x0040) | Out-Null
+                $windowAligned = $true
+            }
+        }
+
+        if ($asyncResult.AsyncWaitHandle.WaitOne(60)) {
             $context = $null
             try {
                 $context = $listener.EndGetContext($asyncResult)
@@ -552,11 +815,52 @@ try {
                     Send-JsonResponse $response 200 @{
                         isWindowsHost = $true
                         autostart     = (Get-AutostartEnabled)
+                        alwaysOnTop   = $script:AlwaysOnTop
+                        compactMode   = $script:CompactMode
+                        hiddenToTray  = $script:HiddenToTray
                         repo          = $cfg.repo
                         branch        = $cfg.branch
                         autoUpdate    = $cfg.autoUpdate
                         installedSha  = $cfg.installedSha
                         appVersion    = $cfg.appVersion
+                    }
+                }
+                elseif ($rawPath -eq "/api/windows/always-on-top" -and $request.HttpMethod -eq "POST") {
+                    $reader = New-Object System.IO.StreamReader($request.InputStream, $request.ContentEncoding)
+                    $body = $reader.ReadToEnd()
+                    $reader.Close()
+                    $payload = $body | ConvertFrom-Json
+                    Apply-AlwaysOnTop ([bool]$payload.enabled)
+                    Send-JsonResponse $response 200 @{
+                        isWindowsHost = $true
+                        alwaysOnTop   = $script:AlwaysOnTop
+                    }
+                }
+                elseif ($rawPath -eq "/api/windows/window-mode" -and $request.HttpMethod -eq "POST") {
+                    $reader = New-Object System.IO.StreamReader($request.InputStream, $request.ContentEncoding)
+                    $body = $reader.ReadToEnd()
+                    $reader.Close()
+                    $payload = $body | ConvertFrom-Json
+                    Apply-CompactWindowMode ([bool]$payload.compact)
+                    Send-JsonResponse $response 200 @{
+                        isWindowsHost = $true
+                        compactMode   = $script:CompactMode
+                    }
+                }
+                elseif ($rawPath -eq "/api/windows/tray" -and $request.HttpMethod -eq "POST") {
+                    $reader = New-Object System.IO.StreamReader($request.InputStream, $request.ContentEncoding)
+                    $body = $reader.ReadToEnd()
+                    $reader.Close()
+                    $payload = $body | ConvertFrom-Json
+                    $action = [string]$payload.action
+                    if ($action -eq "show") {
+                        Restore-FromTray
+                    } else {
+                        Hide-ToTray
+                    }
+                    Send-JsonResponse $response 200 @{
+                        isWindowsHost = $true
+                        hiddenToTray  = $script:HiddenToTray
                     }
                 }
                 elseif ($rawPath -eq "/api/windows/autostart" -and $request.HttpMethod -eq "POST") {
@@ -652,13 +956,20 @@ try {
             }
         }
 
-        if ($null -ne $browserProc -and $browserProc.HasExited) {
-            if (([DateTime]::UtcNow - $lastHeartbeat).TotalSeconds -gt 2) {
-                break
+        if (-not $script:HiddenToTray) {
+            $hasLiveWindow = ($script:AppHwnd -ne [IntPtr]::Zero) -and ([ChronometerWin32]::IsWindow($script:AppHwnd))
+            if (-not $hasLiveWindow -and $null -ne $script:browserProc -and $script:browserProc.HasExited) {
+                if (([DateTime]::UtcNow - $lastHeartbeat).TotalSeconds -gt 3) {
+                    break
+                }
             }
         }
     }
 } finally {
+    if ($null -ne $script:NotifyIcon) {
+        $script:NotifyIcon.Visible = $false
+        $script:NotifyIcon.Dispose()
+    }
     if ($listener.IsListening) {
         $listener.Stop()
     }
