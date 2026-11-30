@@ -750,22 +750,22 @@ export default function App() {
 
   useEffect(() => {
     const anyCompleted = timers.find((t) => t.status === 'completed');
-    let nextTitle = 'Хронометр — Годинник і таймер';
+    let nextTitle = 'TimeCore — Годинник і таймер';
 
     if (anyCompleted) {
       const clean = anyCompleted.label.trim();
       nextTitle = clean
-        ? `Час вийшов! · ${clean} · Хронометр`
-        : 'Час вийшов! · Хронометр';
+        ? `Час вийшов! · ${clean} · TimeCore`
+        : 'Час вийшов! · TimeCore';
     } else if (activeTimer.status === 'running') {
       const secs = Math.ceil(activeTimer.remainingMs / 1000);
       const labelPrefix = activeTimer.label.trim()
         ? `${activeTimer.label.trim()} · `
         : '';
-      nextTitle = `${formatCompactDuration(secs)} · ${labelPrefix}Хронометр`;
+      nextTitle = `${formatCompactDuration(secs)} · ${labelPrefix}TimeCore`;
     } else if (activeTimer.status === 'paused') {
       const secs = Math.ceil(activeTimer.remainingMs / 1000);
-      nextTitle = `Пауза ${formatCompactDuration(secs)} · Хронометр`;
+      nextTitle = `Пауза ${formatCompactDuration(secs)} · TimeCore`;
     }
 
     if (document.title !== nextTitle) {
@@ -1756,19 +1756,15 @@ export default function App() {
     return (
       <div className="min-h-screen bg-[radial-gradient(ellipse_at_top,_#22354c_0%,_#171d25_55%,_#10151c_100%)] text-[#c7d5e0]">
         <div className="fixed bottom-4 right-4 z-50 rounded-md steam-panel border border-[#2a3f5a] shadow-2xl shadow-black/70 px-3.5 py-2.5 flex items-center gap-3">
-          <svg
-            viewBox="0 0 28 28"
-            className="w-6 h-6 shrink-0"
-            aria-hidden="true"
-          >
-            <circle cx="14" cy="14" r="13" fill="#1b2838" stroke="#66c0f4" strokeWidth="1.75" />
-            <circle cx="14" cy="14" r="3.5" fill="none" stroke="#c7d5e0" strokeWidth="1.75" />
-            <line x1="14" y1="14" x2="20" y2="9" stroke="#66c0f4" strokeWidth="2" strokeLinecap="round" />
-            <circle cx="20" cy="9" r="1.8" fill="#66c0f4" />
-          </svg>
+          <img
+            src="/assets/aistudio/TimeCore_Icon_ea425a8a.png"
+            alt="TimeCore"
+            className="w-6 h-6 rounded object-contain shrink-0 select-none pointer-events-none"
+            draggable={false}
+          />
           <div className="min-w-0">
             <p className="text-xs font-semibold text-white truncate">
-              {activeTimer.label.trim() || 'Хронометр'}
+              {activeTimer.label.trim() || 'TimeCore'}
             </p>
             <p
               className={`font-mono text-xs tabular-nums ${
@@ -1912,7 +1908,7 @@ export default function App() {
             isWindowMaximized ? 'max-w-5xl' : 'max-w-[740px]'
           } mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4 relative transition-[max-width] duration-200`}
         >
-          {/* Zone 1: Brand Wordmark */}
+          {/* Zone 1: Brand Logo */}
           <a
             href="#clock-section"
             onClick={(e) => {
@@ -1920,21 +1916,18 @@ export default function App() {
               setIsSettingsMenuOpen(false);
               window.scrollTo({ top: 0, behavior: 'smooth' });
             }}
-            className={`flex items-center gap-2.5 font-display text-lg font-bold tracking-wide text-[#f3f4f6] hover:text-white whitespace-nowrap shrink-0 ${
+            aria-label="TimeCore"
+            title="TimeCore"
+            className={`flex items-center shrink-0 rounded-lg overflow-hidden border border-[#2a3f5a]/70 bg-[#070c14] shadow-sm hover:border-[#66c0f4]/60 transition-colors ${
               isWindowsHost ? 'app-no-drag' : ''
             }`}
           >
-            <svg
-              viewBox="0 0 28 28"
-              className="w-7 h-7 shrink-0"
-              aria-hidden="true"
-            >
-              <circle cx="14" cy="14" r="13" fill="#1b2838" stroke="#66c0f4" strokeWidth="1.75" />
-              <circle cx="14" cy="14" r="3.5" fill="none" stroke="#c7d5e0" strokeWidth="1.75" />
-              <line x1="14" y1="14" x2="20" y2="9" stroke="#66c0f4" strokeWidth="2" strokeLinecap="round" />
-              <circle cx="20" cy="9" r="1.8" fill="#66c0f4" />
-            </svg>
-            <span>Хронометр</span>
+            <img
+              src="/assets/aistudio/_DB34183F-15B6-43E1-BBA0-16610BDCE2EC__f26b6e24.png"
+              alt="TimeCore"
+              className="h-12 w-auto object-contain block select-none pointer-events-none"
+              draggable={false}
+            />
           </a>
 
           {/* Zone 2: Sound + Pin + Compact + Tray + Settings Icon */}

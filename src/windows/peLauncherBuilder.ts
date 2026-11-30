@@ -1,5 +1,13 @@
-// Builds a valid 64-bit Windows PE32+ GUI executable (Chronometer.exe)
+// Builds a valid 64-bit Windows PE32+ GUI executable (TimeCore.exe)
+// with an embedded native multi-resolution icon (.rsrc) from TimeCore_Icon.png
 // that silently locates app\host.ps1 in its directory and launches PowerShell hidden.
+
+import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
 
 function alignUp(value: number, alignment: number): number {
   return Math.ceil(value / alignment) * alignment;
@@ -19,7 +27,157 @@ interface Rel32Patch {
   isRva: boolean;
 }
 
-export function buildChronometerExe(): Buffer {
+interface IcoImageEntry {
+  width: number;
+  height: number;
+  colorCount: number;
+  reserved: number;
+  planes: number;
+  bitCount: number;
+  bytesInRes: number;
+  data: Buffer;
+}
+
+function parseIcoImages(icoBuffer: Buffer): IcoImageEntry[] {
+  if (icoBuffer.length < 6) return [];
+  const reserved = icoBuffer.readUInt16LE(0);
+  const type = icoBuffer.readUInt16LE(2);
+  const count = icoBuffer.readUInt16LE(4);
+  if (reserved !== 0 || type !== 1 || count === 0) return [];
+  if (icoBuffer.length < 6 + count * 16) return [];
+
+  const entries: IcoImageEntry[] = [];
+  for (let i = 0; i < count; i++) {
+    const off = 6 + i * 16;
+    const width = icoBuffer.readUInt8(off + 0);
+    const height = icoBuffer.readUInt8(off + 1);
+    const colorCount = icoBuffer.readUInt8(off + 2);
+    const entryReserved = icoBuffer.readUInt8(off + 3);
+    const planes = icoBuffer.readUInt16LE(off + 4) || 1;
+    const bitCount = icoBuffer.readUInt16LE(off + 6) || 32;
+    const bytesInRes = icoBuffer.readUInt32LE(off + 8);
+    const imageOffset = icoBuffer.readUInt32LE(off + 12);
+    if (imageOffset + bytesInRes <= icoBuffer.length && bytesInRes > 0) {
+      entries.push({
+        width,
+        height,
+        colorCount,
+        reserved: entryReserved,
+        planes,
+        bitCount,
+        bytesInRes,
+        data: icoBuffer.subarray(imageOffset, imageOffset + bytesInRes),
+      });
+    }
+  }
+  return entries;
+}
+
+function buildIconResourceSection(rsrcRva: number, icoBuffer: Buffer): Buffer | null {
+  const images = parseIcoImages(icoBuffer);
+  if (images.length === 0) return null;
+
+  // Build RT_GROUP_ICON payload (6-byte GRPICONDIR + N * 14-byte GRPICONDIRENTRY)
+  const groupIconPayload = Buffer.alloc(6 + images.length * 14);
+  groupIconPayload.writeUInt16LE(0, 0); // idReserved
+  groupIconPayload.writeUInt16LE(1, 2); // idType = 1 (icon)
+  groupIconPayload.writeUInt16LE(images.length, 4);
+  for (let i = 0; i < images.length; i++) {
+    const img = images[i];
+    const off = 6 + i * 14;
+    groupIconPayload.writeUInt8(img.width, off + 0);
+    groupIconPayload.writeUInt8(img.height, off + 1);
+    groupIconPayload.writeUInt8(img.colorCount, off + 2);
+    groupIconPayload.writeUInt8(img.reserved, off + 3);
+    groupIconPayload.writeUInt16LE(img.planes, off + 4);
+    groupIconPayload.writeUInt16LE(img.bitCount, off + 6);
+    groupIconPayload.writeUInt32LE(img.bytesInRes, off + 8);
+    groupIconPayload.writeUInt16LE(i + 1, off + 12); // nID (1-based RT_ICON ID)
+  }
+
+  // Layout offsets inside .rsrc:
+  // 1. Root directory (Type): 16 + 2 * 8 = 32 bytes (ID 3 = RT_ICON, ID 14 = RT_GROUP_ICON)
+  const rootDirSize = 16 + 2 * 8;
+  // 2. Type 3 (RT_ICON) Name/ID directory: 16 + N * 8 bytes
+  const iconIdDirOffset = rootDirSize;
+  const iconIdDirSize = 16 + images.length * 8;
+  // 3. Type 14 (RT_GROUP_ICON) Name/ID directory: 16 + 1 * 8 = 24 bytes
+  const groupIdDirOffset = iconIdDirOffset + iconIdDirSize;
+  const groupIdDirSize = 16 + 8;
+  // 4. Language directories (N for RT_ICON + 1 for RT_GROUP_ICON): each 16 + 8 = 24 bytes
+  const langDirSize = 24;
+  const iconLangDirsOffset = groupIdDirOffset + groupIdDirSize;
+  const groupLangDirOffset = iconLangDirsOffset + images.length * langDirSize;
+  // 5. IMAGE_RESOURCE_DATA_ENTRY structs (N + 1): each 16 bytes
+  const dataEntriesOffset = groupLangDirOffset + langDirSize;
+  const dataEntrySize = 16;
+  const totalMetaSize = dataEntriesOffset + (images.length + 1) * dataEntrySize;
+
+  let payloadCursor = alignUp(totalMetaSize, 4);
+  const iconPayloadOffsets: number[] = [];
+  for (const img of images) {
+    iconPayloadOffsets.push(payloadCursor);
+    payloadCursor = alignUp(payloadCursor + img.data.length, 4);
+  }
+  const groupPayloadOffset = payloadCursor;
+  payloadCursor = alignUp(payloadCursor + groupIconPayload.length, 4);
+
+  const rsrc = Buffer.alloc(payloadCursor);
+
+  const writeDirHeader = (off: number, idCount: number) => {
+    // Characteristics(4)=0, TimeDateStamp(4)=0, Major(2)=0, Minor(2)=0, Named(2)=0, Id(2)=idCount
+    rsrc.writeUInt16LE(0, off + 12);
+    rsrc.writeUInt16LE(idCount, off + 14);
+  };
+
+  // Root directory (sorted ascending: 3 then 14)
+  writeDirHeader(0, 2);
+  rsrc.writeUInt32LE(3, 16); // RT_ICON
+  rsrc.writeUInt32LE((0x80000000 | iconIdDirOffset) >>> 0, 20);
+  rsrc.writeUInt32LE(14, 24); // RT_GROUP_ICON
+  rsrc.writeUInt32LE((0x80000000 | groupIdDirOffset) >>> 0, 28);
+
+  // RT_ICON ID directory
+  writeDirHeader(iconIdDirOffset, images.length);
+  for (let i = 0; i < images.length; i++) {
+    const entryOff = iconIdDirOffset + 16 + i * 8;
+    const langOff = iconLangDirsOffset + i * langDirSize;
+    rsrc.writeUInt32LE(i + 1, entryOff);
+    rsrc.writeUInt32LE((0x80000000 | langOff) >>> 0, entryOff + 4);
+  }
+
+  // RT_GROUP_ICON ID directory
+  writeDirHeader(groupIdDirOffset, 1);
+  rsrc.writeUInt32LE(1, groupIdDirOffset + 16);
+  rsrc.writeUInt32LE((0x80000000 | groupLangDirOffset) >>> 0, groupIdDirOffset + 20);
+
+  // RT_ICON Language directories & DATA_ENTRYs & payloads
+  for (let i = 0; i < images.length; i++) {
+    const langOff = iconLangDirsOffset + i * langDirSize;
+    const dataEntryOff = dataEntriesOffset + i * dataEntrySize;
+    writeDirHeader(langOff, 1);
+    rsrc.writeUInt32LE(0x0409, langOff + 16); // en-US
+    rsrc.writeUInt32LE(dataEntryOff, langOff + 20);
+
+    rsrc.writeUInt32LE(rsrcRva + iconPayloadOffsets[i], dataEntryOff + 0); // OffsetToData (RVA)
+    rsrc.writeUInt32LE(images[i].data.length, dataEntryOff + 4); // Size
+    images[i].data.copy(rsrc, iconPayloadOffsets[i]);
+  }
+
+  // RT_GROUP_ICON Language directory & DATA_ENTRY & payload
+  const groupDataEntryOff = dataEntriesOffset + images.length * dataEntrySize;
+  writeDirHeader(groupLangDirOffset, 1);
+  rsrc.writeUInt32LE(0x0409, groupLangDirOffset + 16);
+  rsrc.writeUInt32LE(groupDataEntryOff, groupLangDirOffset + 20);
+
+  rsrc.writeUInt32LE(rsrcRva + groupPayloadOffset, groupDataEntryOff + 0);
+  rsrc.writeUInt32LE(groupIconPayload.length, groupDataEntryOff + 4);
+  groupIconPayload.copy(rsrc, groupPayloadOffset);
+
+  return rsrc;
+}
+
+export function buildTimeCoreExe(): Buffer {
   const IMAGE_BASE = 0x0000000140000000n;
   const SECTION_ALIGNMENT = 0x1000;
   const FILE_ALIGNMENT = 0x0200;
@@ -28,6 +186,7 @@ export function buildChronometerExe(): Buffer {
   const TEXT_RVA = 0x1000;
   const RDATA_RVA = 0x2000;
   const RELOC_RVA = 0x3000;
+  const RSRC_RVA = 0x4000;
 
   // --- 1. Construct .rdata section (IAT, Import Directory, ILT, Hint/Names, Strings) ---
   const rdataChunks: Buffer[] = [];
@@ -91,10 +250,10 @@ export function buildChronometerExe(): Buffer {
     2
   );
   const strCmdSuffixOffset = pushRdata(encodeUtf16LeNull('"'), 2);
-  const strTitleOffset = pushRdata(encodeUtf16LeNull('Chronometer'), 2);
+  const strTitleOffset = pushRdata(encodeUtf16LeNull('TimeCore'), 2);
   const strExtractErrOffset = pushRdata(
     encodeUtf16LeNull(
-      'Будь ласка, розпакуйте ВСЮ папку Chronometer із ZIP-архіву перед запуском.\r\n\r\nPlease extract the entire Chronometer folder from the ZIP archive before launching.'
+      'Будь ласка, розпакуйте ВСЮ папку TimeCore із ZIP-архіву перед запуском.\r\n\r\nPlease extract the entire TimeCore folder from the ZIP archive before launching.'
     ),
     2
   );
@@ -195,14 +354,6 @@ export function buildChronometerExe(): Buffer {
     emitDisp32Patch(lbl, false);
   };
 
-  // Entrypoint at .text+0
-  // Stack frame layout (0x20D8 bytes -> RSP 16-byte aligned):
-  //   [rsp+0x00..0x4F] outgoing shadow + stack params
-  //   [rsp+0x50..0x67] PROCESS_INFORMATION pi (24B)
-  //   [rsp+0x68..0xCF] STARTUPINFOW si (104B)
-  //   [rsp+0xD0..0x8CF] baseDirBuf (1024 wchars)
-  //   [rsp+0x8D0..0x10CF] psScriptBuf (1024 wchars)
-  //   [rsp+0x10D0..0x20CF] cmdLineBuf (2048 wchars)
   emit(0x48, 0x81, 0xec, 0xd8, 0x20, 0x00, 0x00); // sub rsp, 0x20D8
 
   // Zero stack frame (0x20D0 / 8 = 0x41A qwords)
@@ -341,18 +492,32 @@ export function buildChronometerExe(): Buffer {
   relocRaw.writeUInt32LE(TEXT_RVA, 0);
   relocRaw.writeUInt32LE(12, 4);
 
+  // --- 4. Construct optional .rsrc section (embedded TimeCore.ico resource) ---
+  let rsrcRaw: Buffer | null = null;
+  const icoPath = path.resolve(__dirname, 'TimeCore.ico');
+  if (fs.existsSync(icoPath)) {
+    try {
+      rsrcRaw = buildIconResourceSection(RSRC_RVA, fs.readFileSync(icoPath));
+    } catch {
+      rsrcRaw = null;
+    }
+  }
+
   // Compute section sizes and file offsets
   const textRawSize = alignUp(textRaw.length, FILE_ALIGNMENT);
   const rdataRawSize = alignUp(rdataRaw.length, FILE_ALIGNMENT);
   const relocRawSize = alignUp(relocRaw.length, FILE_ALIGNMENT);
+  const rsrcRawSize = rsrcRaw ? alignUp(rsrcRaw.length, FILE_ALIGNMENT) : 0;
 
   const textFileOffset = HEADERS_SIZE;
   const rdataFileOffset = textFileOffset + textRawSize;
   const relocFileOffset = rdataFileOffset + rdataRawSize;
-  const totalFileSize = relocFileOffset + relocRawSize;
+  const rsrcFileOffset = relocFileOffset + relocRawSize;
+  const totalFileSize = rsrcFileOffset + rsrcRawSize;
 
-  const sizeOfImage =
-    RELOC_RVA + alignUp(relocRaw.length, SECTION_ALIGNMENT);
+  const sizeOfImage = rsrcRaw
+    ? RSRC_RVA + alignUp(rsrcRaw.length, SECTION_ALIGNMENT)
+    : RELOC_RVA + alignUp(relocRaw.length, SECTION_ALIGNMENT);
 
   // Sanity check that sections don't overlap in virtual memory
   if (TEXT_RVA + textRaw.length > RDATA_RVA) {
@@ -361,8 +526,13 @@ export function buildChronometerExe(): Buffer {
   if (RDATA_RVA + rdataRaw.length > RELOC_RVA) {
     throw new Error('.rdata exceeded 4KB RVA window');
   }
+  if (RELOC_RVA + relocRaw.length > RSRC_RVA) {
+    throw new Error('.reloc exceeded 4KB RVA window');
+  }
 
-  // --- 4. Assemble PE32+ Headers ---
+  const numSections = rsrcRaw ? 4 : 3;
+
+  // --- 5. Assemble PE32+ Headers ---
   const pe = Buffer.alloc(totalFileSize);
 
   // DOS Header
@@ -375,7 +545,7 @@ export function buildChronometerExe(): Buffer {
   pe.writeUInt16LE(0x0040, 0x18); // File address of relocation table
   pe.writeUInt32LE(0x0080, 0x3c); // e_lfanew -> PE signature at 0x80
 
-  // Minimal 16-bit DOS stub at 0x40 (exits cleanly if ever run under DOS)
+  // Minimal 16-bit DOS stub at 0x40
   const dosStub = Buffer.from([
     0x0e, 0x1f, 0xba, 0x0e, 0x00, 0xb4, 0x09, 0xcd, 0x21, 0xb8, 0x01, 0x4c,
     0xcd, 0x21,
@@ -389,7 +559,7 @@ export function buildChronometerExe(): Buffer {
 
   // COFF File Header (20 bytes)
   pe.writeUInt16LE(0x8664, coffStart + 0); // Machine: IMAGE_FILE_MACHINE_AMD64
-  pe.writeUInt16LE(3, coffStart + 2); // NumberOfSections: 3
+  pe.writeUInt16LE(numSections, coffStart + 2); // NumberOfSections
   pe.writeUInt32LE(0, coffStart + 4); // TimeDateStamp
   pe.writeUInt32LE(0, coffStart + 8); // PointerToSymbolTable
   pe.writeUInt32LE(0, coffStart + 12); // NumberOfSymbols
@@ -402,7 +572,7 @@ export function buildChronometerExe(): Buffer {
   pe.writeUInt8(14, optStart + 2); // MajorLinkerVersion
   pe.writeUInt8(0, optStart + 3); // MinorLinkerVersion
   pe.writeUInt32LE(textRawSize, optStart + 4); // SizeOfCode
-  pe.writeUInt32LE(rdataRawSize + relocRawSize, optStart + 8); // SizeOfInitializedData
+  pe.writeUInt32LE(rdataRawSize + relocRawSize + rsrcRawSize, optStart + 8); // SizeOfInitializedData
   pe.writeUInt32LE(0, optStart + 12); // SizeOfUninitializedData
   pe.writeUInt32LE(TEXT_RVA, optStart + 16); // AddressOfEntryPoint
   pe.writeUInt32LE(TEXT_RVA, optStart + 20); // BaseOfCode
@@ -420,7 +590,7 @@ export function buildChronometerExe(): Buffer {
   pe.writeUInt32LE(HEADERS_SIZE, optStart + 60); // SizeOfHeaders
   pe.writeUInt32LE(0, optStart + 64); // CheckSum
   pe.writeUInt16LE(2, optStart + 68); // Subsystem: IMAGE_SUBSYSTEM_WINDOWS_GUI
-  pe.writeUInt16LE(0x8160, optStart + 70); // DllCharacteristics: HIGH_ENTROPY_VA | DYNAMIC_BASE | NX_COMPAT | TERMINAL_SERVER_AWARE
+  pe.writeUInt16LE(0x8160, optStart + 70); // DllCharacteristics
   pe.writeBigUInt64LE(0x100000n, optStart + 72); // SizeOfStackReserve (1 MB)
   pe.writeBigUInt64LE(0x10000n, optStart + 80); // SizeOfStackCommit (64 KB)
   pe.writeBigUInt64LE(0x100000n, optStart + 88); // SizeOfHeapReserve
@@ -433,6 +603,11 @@ export function buildChronometerExe(): Buffer {
   // [1] Import Table
   pe.writeUInt32LE(RDATA_RVA + importDirOffset, ddStart + 1 * 8);
   pe.writeUInt32LE(importDirBytes, ddStart + 1 * 8 + 4);
+  // [2] Resource Table (.rsrc)
+  if (rsrcRaw) {
+    pe.writeUInt32LE(RSRC_RVA, ddStart + 2 * 8);
+    pe.writeUInt32LE(rsrcRaw.length, ddStart + 2 * 8 + 4);
+  }
   // [5] Base Relocation Table
   pe.writeUInt32LE(RELOC_RVA, ddStart + 5 * 8);
   pe.writeUInt32LE(relocRaw.length, ddStart + 5 * 8 + 4);
@@ -440,7 +615,7 @@ export function buildChronometerExe(): Buffer {
   pe.writeUInt32LE(RDATA_RVA + iatKernel32Offset, ddStart + 12 * 8);
   pe.writeUInt32LE(iatTotalBytes, ddStart + 12 * 8 + 4);
 
-  // Section Headers (3 * 40 bytes starting at optStart + 240)
+  // Section Headers
   const writeSectionHeader = (
     idx: number,
     name: string,
@@ -462,11 +637,19 @@ export function buildChronometerExe(): Buffer {
   writeSectionHeader(0, '.text', textRaw.length, TEXT_RVA, textRawSize, textFileOffset, 0x60000020);
   writeSectionHeader(1, '.rdata', rdataRaw.length, RDATA_RVA, rdataRawSize, rdataFileOffset, 0x40000040);
   writeSectionHeader(2, '.reloc', relocRaw.length, RELOC_RVA, relocRawSize, relocFileOffset, 0x42000040);
+  if (rsrcRaw) {
+    writeSectionHeader(3, '.rsrc', rsrcRaw.length, RSRC_RVA, rsrcRawSize, rsrcFileOffset, 0x40000040);
+  }
 
   // Copy section payloads
   textRaw.copy(pe, textFileOffset);
   rdataRaw.copy(pe, rdataFileOffset);
   relocRaw.copy(pe, relocFileOffset);
+  if (rsrcRaw) {
+    rsrcRaw.copy(pe, rsrcFileOffset);
+  }
 
   return pe;
 }
+
+export const buildChronometerExe = buildTimeCoreExe;

@@ -10,7 +10,7 @@ import {
   type TimerContextPayload,
 } from './src/server/geminiAssistant.ts';
 import { LOCKED_GITHUB_REPO_SLUG } from './src/utils/githubUpdate.ts';
-import { buildChronometerExe } from './src/windows/peLauncherBuilder.ts';
+import { buildTimeCoreExe } from './src/windows/peLauncherBuilder.ts';
 import {
   readPackageVersion,
   syncAppVersion,
@@ -18,6 +18,7 @@ import {
 import {
   buildHostPs1,
   buildReadmeUa,
+  buildShellConfigJson,
 } from './src/windows/portableScripts.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -62,6 +63,7 @@ async function ensureDistBuilt(): Promise<string> {
     const distMtime = fs.statSync(distIndex).mtimeMs;
     const latestSourceMtime = Math.max(
       getLatestMtimeMs(path.join(__dirname, 'src')),
+      getLatestMtimeMs(path.join(__dirname, 'public')),
       getLatestMtimeMs(path.join(__dirname, 'index.html')),
       getLatestMtimeMs(path.join(__dirname, 'package.json')),
       getLatestMtimeMs(path.join(__dirname, 'vite.config.ts'))
@@ -143,7 +145,7 @@ async function startServer() {
     const repo = LOCKED_GITHUB_REPO_SLUG;
 
     const headers: Record<string, string> = {
-      'User-Agent': 'Chronometer-Steam-App',
+      'User-Agent': 'TimeCore-App',
       Accept: 'application/vnd.github+json',
     };
 
@@ -264,7 +266,7 @@ async function startServer() {
       for (const relPath of files) {
         const fileData = fs.readFileSync(path.join(distDir, relPath));
         const normalized = relPath.split(path.sep).join('/');
-        zip.file(`Chronometer/app/dist/${normalized}`, fileData);
+        zip.file(`TimeCore/app/dist/${normalized}`, fileData);
       }
 
       const webview2Dir = path.resolve(__dirname, 'src', 'windows', 'webview2');
@@ -273,13 +275,28 @@ async function startServer() {
         for (const relPath of wvFiles) {
           const fileData = fs.readFileSync(path.join(webview2Dir, relPath));
           const normalized = relPath.split(path.sep).join('/');
-          zip.file(`Chronometer/app/webview2/${normalized}`, fileData);
+          zip.file(`TimeCore/app/webview2/${normalized}`, fileData);
         }
       }
 
-      zip.file('Chronometer/Chronometer.exe', buildChronometerExe());
+      const icoPath = path.resolve(__dirname, 'src', 'windows', 'TimeCore.ico');
+      if (fs.existsSync(icoPath)) {
+        zip.file('TimeCore/app/TimeCore.ico', fs.readFileSync(icoPath));
+      }
+      const iconPngPath = path.resolve(
+        __dirname,
+        'public',
+        'assets',
+        'aistudio',
+        'TimeCore_Icon_ea425a8a.png'
+      );
+      if (fs.existsSync(iconPngPath)) {
+        zip.file('TimeCore/app/TimeCore_Icon.png', fs.readFileSync(iconPngPath));
+      }
+
+      zip.file('TimeCore/TimeCore.exe', buildTimeCoreExe());
       zip.file(
-        'Chronometer/app/host.ps1',
+        'TimeCore/app/host.ps1',
         buildHostPs1({
           autostart,
           repo,
@@ -288,7 +305,8 @@ async function startServer() {
           appVersion: readPackageVersion(__dirname),
         })
       );
-      zip.file('Chronometer/README-UA.txt', buildReadmeUa());
+      zip.file('TimeCore/app/shell-config.json', buildShellConfigJson());
+      zip.file('TimeCore/README-UA.txt', buildReadmeUa());
 
       const buffer = await zip.generateAsync({
         type: 'nodebuffer',
@@ -299,7 +317,7 @@ async function startServer() {
       res.setHeader('Content-Type', 'application/zip');
       res.setHeader(
         'Content-Disposition',
-        'attachment; filename="Chronometer-Windows-Portable.zip"'
+        'attachment; filename="TimeCore-Windows-Portable.zip"'
       );
       res.setHeader(
         'Cache-Control',

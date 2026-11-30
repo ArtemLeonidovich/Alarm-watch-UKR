@@ -8,6 +8,22 @@ export interface WindowsHostDefaults {
   appVersion?: string;
 }
 
+export function buildShellConfigJson(): string {
+  return JSON.stringify(
+    {
+      frameless: true,
+      decorations: false,
+      titleBarStyle: 'hidden',
+      useWebView2: true,
+      allowBrowserFallback: false,
+      resizable: true,
+      startCentered: true,
+    },
+    null,
+    2
+  );
+}
+
 export function buildHostPs1(defaults: WindowsHostDefaults): string {
   const autostartLiteral = defaults.autostart ? '$true' : '$false';
   const autoUpdateLiteral = defaults.autoUpdate ? '$true' : '$false';
@@ -32,12 +48,34 @@ $BaseUrl = "http://127.0.0.1:$Port/"
 $AppDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RootDir = Split-Path -Parent $AppDir
 $DistDir = Join-Path $AppDir "dist"
-$ExePath = Join-Path $RootDir "Chronometer.exe"
+$ExePath = Join-Path $RootDir "TimeCore.exe"
 $InitFlagPath = Join-Path $AppDir "initialized.flag"
 $UpdateConfigPath = Join-Path $AppDir "update-config.json"
+$ShellConfigPath = Join-Path $AppDir "shell-config.json"
 $RegPath = "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run"
-$RegName = "ChronometerSteam"
+$RegName = "TimeCoreApp"
+$LegacyRegName = "ChronometerSteam"
 $DefaultAutostart = ${autostartLiteral}
+
+$script:ShellConfig = @{
+    frameless            = $true
+    decorations          = $false
+    titleBarStyle        = "hidden"
+    useWebView2          = $true
+    allowBrowserFallback = $false
+    resizable            = $true
+    startCentered        = $true
+}
+if (Test-Path $ShellConfigPath -PathType Leaf) {
+    try {
+        $rawShellCfg = Get-Content -Path $ShellConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($null -ne $rawShellCfg.frameless) { $script:ShellConfig.frameless = [bool]$rawShellCfg.frameless }
+        if ($null -ne $rawShellCfg.decorations) { $script:ShellConfig.decorations = [bool]$rawShellCfg.decorations }
+        if ($null -ne $rawShellCfg.resizable) { $script:ShellConfig.resizable = [bool]$rawShellCfg.resizable }
+    } catch {}
+} else {
+    try { ($script:ShellConfig | ConvertTo-Json -Depth 4) | Set-Content -Path $ShellConfigPath -Encoding UTF8 } catch {}
+}
 
 function Normalize-GitHubRepo([string]$RawRepo) {
     if ([string]::IsNullOrWhiteSpace($RawRepo)) { return "" }
@@ -94,10 +132,14 @@ function Test-IsTempDirectory([string]$PathToCheck) {
 function Get-AutostartEnabled {
     try {
         $prop = Get-ItemProperty -Path $RegPath -Name $RegName -ErrorAction SilentlyContinue
-        if ($null -eq $prop -or [string]::IsNullOrWhiteSpace($prop.$RegName)) {
-            return $false
+        if ($null -ne $prop -and -not [string]::IsNullOrWhiteSpace($prop.$RegName)) {
+            return $true
         }
-        return $true
+        $legacyProp = Get-ItemProperty -Path $RegPath -Name $LegacyRegName -ErrorAction SilentlyContinue
+        if ($null -ne $legacyProp -and -not [string]::IsNullOrWhiteSpace($legacyProp.$LegacyRegName)) {
+            return $true
+        }
+        return $false
     } catch {
         return $false
     }
@@ -111,30 +153,37 @@ function Set-AutostartEnabled([bool]$Enable) {
         $targetExe = $ExePath
         if (Test-IsTempDirectory $RootDir) {
             # Mirror portable app into persistent LocalAppData folder so temp cleanup never breaks Windows startup
-            $persistentRoot = Join-Path $env:LocalAppData "ChronometerApp"
+            $persistentRoot = Join-Path $env:LocalAppData "TimeCoreApp"
             if (-not (Test-Path $persistentRoot)) {
                 New-Item -ItemType Directory -Path $persistentRoot -Force | Out-Null
             }
             Copy-Item -Path (Join-Path $RootDir "*") -Destination $persistentRoot -Recurse -Force
-            $targetExe = Join-Path $persistentRoot "Chronometer.exe"
+            $targetExe = Join-Path $persistentRoot "TimeCore.exe"
         }
         $cmdValue = '"' + $targetExe + '"'
         Set-ItemProperty -Path $RegPath -Name $RegName -Value $cmdValue -Force
+        Remove-ItemProperty -Path $RegPath -Name $LegacyRegName -ErrorAction SilentlyContinue
     } else {
         if (Test-Path $RegPath) {
             Remove-ItemProperty -Path $RegPath -Name $RegName -ErrorAction SilentlyContinue
+            Remove-ItemProperty -Path $RegPath -Name $LegacyRegName -ErrorAction SilentlyContinue
         }
     }
 }
 
-# Repair broken, legacy (.vbs/.cmd), or temp-folder autostart entry automatically on launch
+# Repair broken, legacy (.vbs/.cmd/Chronometer), temp-folder, or outdated-path autostart entry automatically on launch
 if (Get-AutostartEnabled) {
     try {
         $regVal = [string](Get-ItemProperty -Path $RegPath -Name $RegName -ErrorAction SilentlyContinue).$RegName
-        $needsRepair = $false
+        $hasLegacy = $false
+        if ([string]::IsNullOrWhiteSpace($regVal)) {
+            $regVal = [string](Get-ItemProperty -Path $RegPath -Name $LegacyRegName -ErrorAction SilentlyContinue).$LegacyRegName
+            if (-not [string]::IsNullOrWhiteSpace($regVal)) { $hasLegacy = $true }
+        }
+        $needsRepair = $hasLegacy
         if ($regVal -match '"([^"]+)"') {
             $registeredPath = $Matches[1]
-            if (-not (Test-Path $registeredPath -PathType Leaf) -or (Test-IsTempDirectory $registeredPath) -or ($registeredPath -notmatch '\\.exe$')) {
+            if (-not (Test-Path $registeredPath -PathType Leaf) -or (Test-IsTempDirectory $registeredPath) -or ($registeredPath -notmatch '\\.exe$') -or ($registeredPath -ne $ExePath)) {
                 $needsRepair = $true
             }
         } else {
@@ -156,7 +205,7 @@ function Invoke-GitHubCheck([string]$RawRepo, [string]$Branch) {
     }
 
     $headers = @{
-        "User-Agent" = "Chronometer-Windows-App"
+        "User-Agent" = "TimeCore-Windows-App"
         "Accept"     = "application/vnd.github+json"
     }
 
@@ -226,7 +275,7 @@ function Invoke-GitHubCheck([string]$RawRepo, [string]$Branch) {
 
 function Download-FileWithWebClient([string]$Url, [string]$OutPath) {
     $wc = New-Object System.Net.WebClient
-    $wc.Headers.Add("User-Agent", "Chronometer-Windows-App")
+    $wc.Headers.Add("User-Agent", "TimeCore-Windows-App")
     try {
         $wc.DownloadFile($Url, $OutPath)
     } finally {
@@ -463,9 +512,10 @@ function Apply-GitHubUpdate([string]$RawRepo, [string]$Branch) {
                 $syncScriptPath = Join-Path $buildCacheDir "_sync_win_host.mts"
                 $syncCfgPath = Join-Path $buildCacheDir "_sync_win_host.json"
                 $syncPayload = @{
-                    hostPath = $hostPath
-                    exePath  = $ExePath
-                    defaults = @{
+                    hostPath        = $hostPath
+                    shellConfigPath = $ShellConfigPath
+                    exePath         = $ExePath
+                    defaults        = @{
                         autostart  = (Get-AutostartEnabled)
                         repo       = $Repo
                         branch     = $Branch
@@ -474,13 +524,22 @@ function Apply-GitHubUpdate([string]$RawRepo, [string]$Branch) {
                     }
                 } | ConvertTo-Json -Depth 4
                 Set-Content -Path $syncCfgPath -Value $syncPayload -Encoding UTF8
+                $repoIco = Join-Path $buildCacheDir "src\\windows\\TimeCore.ico"
+                if (Test-Path $repoIco -PathType Leaf) {
+                    Copy-Item -Path $repoIco -Destination (Join-Path $AppDir "TimeCore.ico") -Force -ErrorAction SilentlyContinue
+                }
+                $repoIconPng = Join-Path $buildCacheDir "public\\assets\\aistudio\\TimeCore_Icon_ea425a8a.png"
+                if (Test-Path $repoIconPng -PathType Leaf) {
+                    Copy-Item -Path $repoIconPng -Destination (Join-Path $AppDir "TimeCore_Icon.png") -Force -ErrorAction SilentlyContinue
+                }
                 $syncCode = @"
 import fs from 'fs';
-import { buildHostPs1 } from './src/windows/portableScripts.ts';
-import { buildChronometerExe } from './src/windows/peLauncherBuilder.ts';
+import { buildHostPs1, buildShellConfigJson } from './src/windows/portableScripts.ts';
+import { buildTimeCoreExe } from './src/windows/peLauncherBuilder.ts';
 const cfg = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
 fs.writeFileSync(cfg.hostPath, buildHostPs1(cfg.defaults), 'utf8');
-try { fs.writeFileSync(cfg.exePath, buildChronometerExe()); } catch {}
+try { fs.writeFileSync(cfg.shellConfigPath, buildShellConfigJson(), 'utf8'); } catch {}
+try { fs.writeFileSync(cfg.exePath, buildTimeCoreExe()); } catch {}
 "@
                 Set-Content -Path $syncScriptPath -Value $syncCode -Encoding UTF8
                 $buildLogPath = Join-Path $AppDir "last-build.log"
@@ -679,7 +738,7 @@ public static class ChronometerWin32 {
             StringBuilder sb = new StringBuilder(256);
             GetWindowText(hWnd, sb, sb.Capacity);
             string title = sb.ToString();
-            if (!string.IsNullOrEmpty(title) && title.IndexOf("Хронометр", StringComparison.OrdinalIgnoreCase) >= 0) {
+            if (!string.IsNullOrEmpty(title) && (title.IndexOf("TimeCore", StringComparison.OrdinalIgnoreCase) >= 0 || title.IndexOf("Хронометр", StringComparison.OrdinalIgnoreCase) >= 0)) {
                 found = hWnd;
                 return false;
             }
@@ -925,9 +984,9 @@ public class ChronometerShellForm : Form {
         this.MinimizeBox = false;
         this.MaximizeBox = false;
         this.StartPosition = FormStartPosition.Manual;
-        this.BackColor = Color.FromArgb(255, 42, 63, 90);
-        this.Padding = new Padding(1);
-        this.Text = "Хронометр";
+        this.BackColor = Color.FromArgb(255, 23, 29, 37);
+        this.Padding = new Padding(0);
+        this.Text = "TimeCore";
         this.ShowInTaskbar = true;
         this.MinimumSize = new Size(336, 304);
         this.SetStyle(ControlStyles.ResizeRedraw, true);
@@ -941,6 +1000,16 @@ public class ChronometerShellForm : Form {
         this.WebView.CreationProperties = props;
         this.Controls.Add(this.WebView);
         ((ISupportInitialize)this.WebView).EndInit();
+    }
+
+    protected override CreateParams CreateParams {
+        get {
+            CreateParams cp = base.CreateParams;
+            cp.Style &= ~0x00C00000; // WS_CAPTION
+            cp.Style &= ~0x00800000; // WS_BORDER
+            cp.Style &= ~0x00040000; // WS_THICKFRAME
+            return cp;
+        }
     }
 
     protected override void OnHandleCreated(EventArgs e) {
@@ -1034,9 +1103,15 @@ public class ChronometerShellForm : Form {
     }
 
     protected override void WndProc(ref Message m) {
+        const int WM_NCCALCSIZE = 0x0083;
         const int WM_NCHITTEST = 0x0084;
         const int WM_NCLBUTTONDBLCLK = 0x00A3;
         const int HTCAPTION = 2;
+
+        if (m.Msg == WM_NCCALCSIZE && m.WParam != IntPtr.Zero) {
+            m.Result = IntPtr.Zero;
+            return;
+        }
 
         if (m.Msg == WM_NCLBUTTONDBLCLK && m.WParam == (IntPtr)HTCAPTION) {
             if (OnCaptionDoubleClick != null) {
@@ -1214,7 +1289,7 @@ function Apply-CompactWindowMode([bool]$compact) {
         $script:IsMaximized = $false
         $script:ShellForm.IsCompactMode = $compact
         $script:ShellForm.IsMaximizedMode = $false
-        $script:ShellForm.Padding = New-Object System.Windows.Forms.Padding 1
+        $script:ShellForm.Padding = New-Object System.Windows.Forms.Padding 0
 
         $target = if ($compact) {
             if ($null -ne $script:CompactBounds) { $script:CompactBounds } else { Get-CompactCornerBounds }
@@ -1287,7 +1362,7 @@ function Invoke-WindowAction([string]$action) {
             } else {
                 $script:IsMaximized = $false
                 $script:ShellForm.IsMaximizedMode = $false
-                $script:ShellForm.Padding = New-Object System.Windows.Forms.Padding 1
+                $script:ShellForm.Padding = New-Object System.Windows.Forms.Padding 0
                 $target = if ($null -ne $script:NormalBounds) { $script:NormalBounds } else { Get-ProportionalBounds }
                 $script:ShellForm.Bounds = New-Object System.Drawing.Rectangle ([int]$target.X), ([int]$target.Y), ([int]$target.W), ([int]$target.H)
             }
@@ -1350,7 +1425,7 @@ function Hide-ToTray {
         $script:ShellForm.Hide()
         if ($null -ne $script:NotifyIcon) {
             try {
-                $script:NotifyIcon.ShowBalloonTip(1800, "Хронометр", "Програму згорнуто в трей. Натисніть на іконку, щоб розгорнути.", [System.Windows.Forms.ToolTipIcon]::Info)
+                $script:NotifyIcon.ShowBalloonTip(1800, "TimeCore", "Програму згорнуто в трей. Натисніть на іконку, щоб розгорнути.", [System.Windows.Forms.ToolTipIcon]::Info)
             } catch {}
         }
         return
@@ -1361,7 +1436,7 @@ function Hide-ToTray {
         [ChronometerWin32]::ShowWindow($hwnd, 0) | Out-Null
         if ($null -ne $script:NotifyIcon) {
             try {
-                $script:NotifyIcon.ShowBalloonTip(1800, "Хронометр", "Програму згорнуто в трей. Натисніть на іконку, щоб розгорнути.", [System.Windows.Forms.ToolTipIcon]::Info)
+                $script:NotifyIcon.ShowBalloonTip(1800, "TimeCore", "Програму згорнуто в трей. Натисніть на іконку, щоб розгорнути.", [System.Windows.Forms.ToolTipIcon]::Info)
             } catch {}
         }
     }
@@ -1390,6 +1465,29 @@ function Restore-FromTray {
 }
 
 function New-ChronometerTrayIcon {
+    $icoPath = Join-Path $AppDir "TimeCore.ico"
+    if (Test-Path $icoPath -PathType Leaf) {
+        try {
+            return (New-Object System.Drawing.Icon($icoPath))
+        } catch {}
+    }
+
+    $pngPath = Join-Path $AppDir "TimeCore_Icon.png"
+    if (Test-Path $pngPath -PathType Leaf) {
+        try {
+            $srcBmp = [System.Drawing.Bitmap]::FromFile($pngPath)
+            $resized = New-Object System.Drawing.Bitmap 64, 64
+            $gr = [System.Drawing.Graphics]::FromImage($resized)
+            $gr.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+            $gr.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+            $gr.DrawImage($srcBmp, 0, 0, 64, 64)
+            $gr.Dispose()
+            $srcBmp.Dispose()
+            $hIconFromPng = $resized.GetHicon()
+            return [System.Drawing.Icon]::FromHandle($hIconFromPng)
+        } catch {}
+    }
+
     $bmp = New-Object System.Drawing.Bitmap 32, 32
     $g = [System.Drawing.Graphics]::FromImage($bmp)
     $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
@@ -1731,11 +1829,11 @@ try { [ChronometerWin32]::SetProcessDPIAware() | Out-Null } catch {}
 $appIcon = New-ChronometerTrayIcon
 $script:NotifyIcon = New-Object System.Windows.Forms.NotifyIcon
 $script:NotifyIcon.Icon = $appIcon
-$script:NotifyIcon.Text = "Хронометр"
+$script:NotifyIcon.Text = "TimeCore"
 $script:NotifyIcon.Visible = $true
 
 $trayMenu = New-Object System.Windows.Forms.ContextMenuStrip
-$trayShowItem = New-Object System.Windows.Forms.ToolStripMenuItem "Показати Хронометр"
+$trayShowItem = New-Object System.Windows.Forms.ToolStripMenuItem "Показати TimeCore"
 $trayShowItem.Add_Click({ Restore-FromTray })
 
 $script:TrayPinItem = New-Object System.Windows.Forms.ToolStripMenuItem "Закріпити поверх всіх вікон"
@@ -1786,7 +1884,7 @@ try {
             [System.Threading.SynchronizationContext]::SetSynchronizationContext((New-Object System.Windows.Forms.WindowsFormsSynchronizationContext))
         }
 
-        $profileDir = Join-Path $env:LocalAppData "ChronometerSteam\\WebView2"
+        $profileDir = Join-Path $env:LocalAppData "TimeCore\\WebView2"
         if (-not (Test-Path $profileDir)) {
             New-Item -ItemType Directory -Path $profileDir -Force | Out-Null
         }
@@ -1806,7 +1904,7 @@ try {
             try { Set-Content -Path $wvErrorLogPath -Value $errMsg -Encoding UTF8 } catch {}
             [System.Windows.Forms.MessageBox]::Show(
                 "Не вдалося ініціалізувати безрамкове вікно WebView2.\`n\`nДеталі збережено у: $wvErrorLogPath\`n\`n$errMsg",
-                "Хронометр — Помилка WebView2",
+                "TimeCore — Помилка WebView2",
                 [System.Windows.Forms.MessageBoxButtons]::OK,
                 [System.Windows.Forms.MessageBoxIcon]::Error
             ) | Out-Null
@@ -1825,8 +1923,8 @@ try {
 
     if (-not $webViewReady) {
         [System.Windows.Forms.MessageBox]::Show(
-            "Не вдалося запустити безрамкове вікно WebView2. Переконайтеся, що розпаковано всю папку Chronometer та встановлено Microsoft Edge WebView2 Runtime.\`n\`nЛог помилки: $wvErrorLogPath",
-            "Хронометр — Помилка запуску",
+            "Не вдалося запустити безрамкове вікно WebView2. Переконайтеся, що розпаковано всю папку TimeCore та встановлено Microsoft Edge WebView2 Runtime.\`n\`nЛог помилки: $wvErrorLogPath",
+            "TimeCore — Помилка запуску",
             [System.Windows.Forms.MessageBoxButtons]::OK,
             [System.Windows.Forms.MessageBoxIcon]::Error
         ) | Out-Null
@@ -1845,12 +1943,12 @@ try {
 }
 
 export function buildReadmeUa(): string {
-  return `\uFEFFХРОНОМЕТР — ПОРТАТИВНА ПРОГРАМА ДЛЯ WINDOWS (БЕЗ ВСТАНОВЛЕННЯ)
+  return `\uFEFFTIMECORE — ПОРТАТИВНА ПРОГРАМА ДЛЯ WINDOWS (БЕЗ ВСТАНОВЛЕННЯ)
 ==================================================================
 
 ЯК ЗАПУСТИТИ:
 1. Розпакуйте цей ZIP-архів у будь-яку зручну папку (наприклад, на Робочий стіл або флешку).
-2. Двічі натисніть файл Chronometer.exe.
+2. Двічі натисніть файл TimeCore.exe.
 3. Програма відкриється у чистому безрамковому вікні (без системної оболонки браузера) без інсталяції.
 
 АВТОЗАПУСК ІЗ WINDOWS:

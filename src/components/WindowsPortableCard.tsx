@@ -44,7 +44,7 @@ export const WindowsPortableBody = memo(function WindowsPortableBody({
       const objectUrl = URL.createObjectURL(blob);
       const link = document.createElement('a');
       link.href = objectUrl;
-      link.download = 'Chronometer-Windows-Portable.zip';
+      link.download = 'TimeCore-Windows-Portable.zip';
       document.body.appendChild(link);
       link.click();
       link.remove();
@@ -78,7 +78,7 @@ export const WindowsPortableBody = memo(function WindowsPortableBody({
               <p className="text-xs text-[#8f98a0] mt-0.5">
                 {autostartEnabled
                   ? 'Увімкнено · Програма стартує після входу в систему'
-                  : 'Вимкнено · Запуск лише вручну через Chronometer.exe'}
+                  : 'Вимкнено · Запуск лише вручну через TimeCore.exe'}
               </p>
             </div>
           </div>
@@ -109,9 +109,10 @@ export const WindowsPortableBody = memo(function WindowsPortableBody({
   return (
     <div className="space-y-4">
       <p className="text-sm text-[#c7d5e0] leading-relaxed">
-        Завантажте портативну версію для Windows: розпакуйте архів у будь-яку
+        Завантажте портативну версію для Windows: розпакуйте архів у нову
         папку або на флешку та запускайте без інсталяції. Програма працює
-        офлайн в окремому вікні й підтримує керування автозапуском Windows.
+        офлайн у безрамковому вікні (лише робоча область, без системної
+        оболонки браузера) й підтримує автозапуск Windows.
       </p>
 
       <label className="flex items-center justify-between gap-3 rounded steam-well border border-[#233346] hover:border-[#35506d] px-4 py-3 cursor-pointer transition-colors">
@@ -143,7 +144,7 @@ export const WindowsPortableBody = memo(function WindowsPortableBody({
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pt-1">
         <p className="text-xs text-[#8f98a0] leading-relaxed">
           Після завантаження розпакуйте архів і запустіть{' '}
-          <span className="font-mono text-[#c7d5e0]">Chronometer.exe</span>
+          <span className="font-mono text-[#c7d5e0]">TimeCore.exe</span>
         </p>
 
         <button
