@@ -52,7 +52,7 @@ function Normalize-GitHubRepo([string]$RawRepo) {
 }
 
 function Step-AppVersion([string]$CurrentVersion) {
-    if ($CurrentVersion -match '^(\d+)\.(\d+)\.(\d+)$') {
+    if ($CurrentVersion -match '^(\\d+)\\.(\\d+)\\.(\\d+)$') {
         $maj = [int]$Matches[1]
         $min = [int]$Matches[2]
         $pat = [int]$Matches[3] + 1
@@ -75,7 +75,7 @@ function Get-UpdateConfig {
             if ($null -ne $raw.branch -and -not [string]::IsNullOrWhiteSpace($raw.branch)) { $cfg.branch = [string]$raw.branch }
             if ($null -ne $raw.autoUpdate) { $cfg.autoUpdate = [bool]$raw.autoUpdate }
             if ($null -ne $raw.installedSha) { $cfg.installedSha = [string]$raw.installedSha }
-            if ($null -ne $raw.appVersion -and ([string]$raw.appVersion) -match '^\d+\.\d+\.\d+$') { $cfg.appVersion = [string]$raw.appVersion }
+            if ($null -ne $raw.appVersion -and ([string]$raw.appVersion) -match '^\\d+\\.\\d+\\.\\d+$') { $cfg.appVersion = [string]$raw.appVersion }
         } catch {}
     }
     return $cfg
@@ -836,7 +836,7 @@ function Ensure-WebView2RuntimeAvailable {
 
 function Initialize-WebViewHostType {
     [ChronometerWin32]::UnblockPath($ExePath)
-    [ChronometerWin32]::UnblockPath((Join-Path $AppDir "host.ps1"))
+    Unblock-DirectoryTree $AppDir
     $wv = Ensure-WebView2Assemblies
     $env:PATH = "$($wv.LoaderDir);$($wv.Root);$env:PATH"
 
@@ -846,12 +846,6 @@ function Initialize-WebViewHostType {
             Copy-Item -Path $wv.LoaderDll -Destination $rootLoaderCopy -Force
             [ChronometerWin32]::UnblockPath($rootLoaderCopy)
         } catch {}
-    }
-
-    $hLoader = [ChronometerWin32]::LoadLibrary($wv.LoaderDll)
-    if ($hLoader -eq [IntPtr]::Zero) {
-        $win32Err = [System.Runtime.InteropServices.Marshal]::GetLastWin32Error()
-        throw "Не вдалося завантажити WebView2Loader.dll ($($wv.LoaderDll)), Win32 код: $win32Err"
     }
 
     if (-not $script:WvAssemblyResolverRegistered) {
@@ -870,6 +864,12 @@ function Initialize-WebViewHostType {
     try {
         [Microsoft.Web.WebView2.Core.CoreWebView2Environment]::SetLoaderDllFolderPath($wv.LoaderDir)
     } catch {}
+
+    $hLoader = [ChronometerWin32]::LoadLibrary($wv.LoaderDll)
+    if ($hLoader -eq [IntPtr]::Zero) {
+        $win32Err = [System.Runtime.InteropServices.Marshal]::GetLastWin32Error()
+        throw "Не вдалося завантажити WebView2Loader.dll ($($wv.LoaderDll)), Win32 код: $win32Err"
+    }
 
     [void](Ensure-WebView2RuntimeAvailable)
 
@@ -936,6 +936,9 @@ public class ChronometerShellForm : Form {
         ((ISupportInitialize)this.WebView).BeginInit();
         this.WebView.Dock = DockStyle.Fill;
         this.WebView.DefaultBackgroundColor = Color.FromArgb(255, 23, 29, 37);
+        CoreWebView2CreationProperties props = new CoreWebView2CreationProperties();
+        props.UserDataFolder = _userDataFolder;
+        this.WebView.CreationProperties = props;
         this.Controls.Add(this.WebView);
         ((ISupportInitialize)this.WebView).EndInit();
     }
@@ -958,9 +961,6 @@ public class ChronometerShellForm : Form {
 
     private void InitializeWebView() {
         try {
-            CoreWebView2CreationProperties props = new CoreWebView2CreationProperties();
-            props.UserDataFolder = _userDataFolder;
-            this.WebView.CreationProperties = props;
             this.WebView.CoreWebView2InitializationCompleted += OnCoreWebView2InitializationCompleted;
             this.WebView.Source = new Uri(_startUrl);
         } catch (Exception ex) {
@@ -1386,8 +1386,6 @@ function Restore-FromTray {
         if ($script:AlwaysOnTop) {
             Apply-AlwaysOnTop $true
         }
-    } else {
-        $script:browserProc = Open-AppWindow
     }
 }
 
@@ -1417,43 +1415,6 @@ function New-ChronometerTrayIcon {
     $hIcon = $bmp.GetHicon()
     $icon = [System.Drawing.Icon]::FromHandle($hIcon)
     return $icon
-}
-
-function Find-BrowserExecutable {
-    $candidates = @(
-        "$env:ProgramFiles (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
-        "$env:ProgramFiles\\Microsoft\\Edge\\Application\\msedge.exe",
-        "$env:LocalAppData\\Microsoft\\Edge\\Application\\msedge.exe",
-        "$env:ProgramFiles\\Google\\Chrome\\Application\\chrome.exe",
-        "$env:ProgramFiles (x86)\\Google\\Chrome\\Application\\chrome.exe",
-        "$env:LocalAppData\\Google\\Chrome\\Application\\chrome.exe"
-    )
-    foreach ($path in $candidates) {
-        if (Test-Path $path) {
-            return $path
-        }
-    }
-    return $null
-}
-
-function Open-AppWindow {
-    $browser = Find-BrowserExecutable
-    $profileDir = Join-Path $env:LocalAppData "ChronometerSteam"
-    $bounds = Get-ProportionalBounds
-    if ($null -ne $browser) {
-        $args = @(
-            "--app=$BaseUrl",
-            "--user-data-dir=""$profileDir""",
-            "--window-size=$($bounds.W),$($bounds.H)",
-            "--window-position=$($bounds.X),$($bounds.Y)",
-            "--no-first-run",
-            "--no-default-browser-check"
-        )
-        return Start-Process -FilePath $browser -ArgumentList $args -PassThru
-    } else {
-        Start-Process $BaseUrl
-        return $null
-    }
 }
 
 # Apply initial autostart & update config on very first launch
@@ -1487,20 +1448,40 @@ try {
         } catch {}
     }
 
-    # Replace stale/older host.ps1 processes holding port $Port so the updated frameless host takes over cleanly
+    # Terminate any older host.ps1 or legacy browser --app windows holding/targeting port $Port
     try {
-        $oldHosts = @(Get-WmiObject Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -match 'host\\.ps1' })
-        foreach ($oldProc in $oldHosts) {
-            try { Stop-Process -Id ([int]$oldProc.ProcessId) -Force -ErrorAction SilentlyContinue } catch {}
+        $procs = @()
+        try {
+            $procs = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
+        } catch {
+            $procs = @(Get-WmiObject Win32_Process -ErrorAction SilentlyContinue)
         }
-        Start-Sleep -Milliseconds 350
+        foreach ($p in $procs) {
+            if ([int]$p.ProcessId -eq $PID) { continue }
+            $pName = [string]$p.Name
+            $pCmd = [string]$p.CommandLine
+            if (($pName -match '^(powershell|pwsh)\\.exe$' -and $pCmd -match 'host\\.ps1') -or
+                ($pName -match '^(msedge|chrome)\\.exe$' -and $pCmd -match "127\\.0\\.0\\.1:$Port")) {
+                try { Stop-Process -Id ([int]$p.ProcessId) -Force -ErrorAction SilentlyContinue } catch {}
+            }
+        }
     } catch {}
 
-    $listener = New-Object System.Net.HttpListener
-    $listener.Prefixes.Add($BaseUrl)
-    try {
-        $listener.Start()
-    } catch {
+    $startedAfterTakeover = $false
+    for ($attempt = 0; $attempt -lt 12; $attempt++) {
+        Start-Sleep -Milliseconds 200
+        $listener = New-Object System.Net.HttpListener
+        $listener.Prefixes.Add($BaseUrl)
+        try {
+            $listener.Start()
+            $startedAfterTakeover = $true
+            break
+        } catch {
+            try { $listener.Close() } catch {}
+        }
+    }
+
+    if (-not $startedAfterTakeover) {
         try {
             $showBody = '{"action":"show"}'
             Invoke-RestMethod -Uri ($BaseUrl + "api/windows/tray") -Method Post -ContentType "application/json" -Body $showBody -TimeoutSec 2 | Out-Null

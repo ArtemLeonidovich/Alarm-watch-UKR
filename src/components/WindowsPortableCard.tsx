@@ -33,9 +33,10 @@ export const WindowsPortableBody = memo(function WindowsPortableBody({
         autoUpdate: autoUpdateEnabled ? '1' : '0',
         repo: githubRepo.trim(),
         branch: githubBranch.trim() || 'main',
+        t: String(Date.now()),
       });
       const url = `/api/download-windows?${params.toString()}`;
-      const response = await fetch(url);
+      const response = await fetch(url, { cache: 'no-store' });
       if (!response.ok) {
         throw new Error('Помилка завантаження');
       }
