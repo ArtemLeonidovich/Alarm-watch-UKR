@@ -1,13 +1,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDownToLine,
+  Copy,
   Maximize2,
   Minimize2,
+  Minus,
   Pin,
   PinOff,
   Settings,
+  Square,
   Volume2,
   VolumeX,
+  X,
 } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
 import { CompactTimerWidget } from './components/CompactTimerWidget';
@@ -86,6 +90,7 @@ export default function App() {
   const [autostartLoading, setAutostartLoading] = useState<boolean>(false);
   const [isAlwaysOnTop, setIsAlwaysOnTop] = useState<boolean>(false);
   const [isCompactMode, setIsCompactMode] = useState<boolean>(false);
+  const [isWindowMaximized, setIsWindowMaximized] = useState<boolean>(false);
   const [isMinimizedToTray, setIsMinimizedToTray] = useState<boolean>(false);
   const [compactPos, setCompactPos] = useState<{ x: number; y: number } | null>(
     () => {
@@ -354,6 +359,7 @@ export default function App() {
             autostart?: boolean;
             alwaysOnTop?: boolean;
             compactMode?: boolean;
+            isMaximized?: boolean;
             hiddenToTray?: boolean;
             repo?: string;
             branch?: string;
@@ -370,6 +376,9 @@ export default function App() {
             }
             if (typeof data.compactMode === 'boolean') {
               setIsCompactMode(data.compactMode);
+            }
+            if (typeof data.isMaximized === 'boolean') {
+              setIsWindowMaximized(data.isMaximized);
             }
 
             if (data.branch && !localStorage.getItem(STORAGE_KEYS.githubBranch)) {
@@ -1476,6 +1485,7 @@ export default function App() {
         const data = (await res.json()) as {
           alwaysOnTop?: boolean;
           compactMode?: boolean;
+          isMaximized?: boolean;
         } | null;
         if (!data) return;
         if (typeof data.alwaysOnTop === 'boolean') {
@@ -1483,6 +1493,9 @@ export default function App() {
         }
         if (typeof data.compactMode === 'boolean') {
           setIsCompactMode(data.compactMode);
+        }
+        if (typeof data.isMaximized === 'boolean') {
+          setIsWindowMaximized(data.isMaximized);
         }
       } catch {
         // Ignore
@@ -1580,6 +1593,44 @@ export default function App() {
       setIsMinimizedToTray(true);
     }
   }, [isWindowsHost]);
+
+  const handleStartWindowDrag = useCallback(() => {
+    if (!isWindowsHost) return;
+    void fetch('/api/windows/drag-begin', { method: 'POST' }).catch(() => {
+      // Ignore
+    });
+  }, [isWindowsHost]);
+
+  const handleWindowAction = useCallback(
+    async (action: 'minimize' | 'toggle-maximize' | 'close') => {
+      setIsSettingsMenuOpen(false);
+      if (isWindowsHost) {
+        try {
+          const res = await fetch('/api/windows/window-action', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ action }),
+          });
+          if (res.ok) {
+            const data = (await res.json()) as { isMaximized?: boolean };
+            if (typeof data.isMaximized === 'boolean') {
+              setIsWindowMaximized(data.isMaximized);
+            }
+          }
+        } catch {
+          // Ignore
+        }
+        return;
+      }
+
+      if (action === 'minimize' || action === 'close') {
+        setIsMinimizedToTray(true);
+      } else if (action === 'toggle-maximize') {
+        setIsWindowMaximized((prev) => !prev);
+      }
+    },
+    [isWindowsHost]
+  );
 
   const handleCompactPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (isWindowsHost) return;
@@ -1726,6 +1777,8 @@ export default function App() {
             onToggleAlwaysOnTop={handleToggleAlwaysOnTop}
             onMinimizeToTray={handleMinimizeToTray}
             onExpandToFull={() => void handleSetCompactMode(false)}
+            onCloseWindow={() => void handleWindowAction('close')}
+            onStartWindowDrag={isWindowsHost ? handleStartWindowDrag : undefined}
           />
         </div>
       );
@@ -1774,13 +1827,37 @@ export default function App() {
   }
 
   return (
-    <div className="min-h-screen bg-[radial-gradient(ellipse_at_top,_#22354c_0%,_#171d25_55%,_#10151c_100%)] text-[#c7d5e0]">
-      {/* Steam Desktop Client Top Bar */}
+    <div
+      className={`min-h-screen bg-[radial-gradient(ellipse_at_top,_#22354c_0%,_#171d25_55%,_#10151c_100%)] text-[#c7d5e0] ${
+        isWindowsHost ? 'border border-[#2a3f5a]/85' : ''
+      }`}
+    >
+      {/* Steam Desktop Client Top Bar (Frameless Drag & Controls Area) */}
       <header
+        onMouseDown={(e) => {
+          if (!isWindowsHost || e.button !== 0) return;
+          if ((e.target as HTMLElement)?.closest('button, a, input, select')) {
+            return;
+          }
+          handleStartWindowDrag();
+        }}
+        onDoubleClick={(e) => {
+          if (!isWindowsHost) return;
+          if ((e.target as HTMLElement)?.closest('button, a, input, select')) {
+            return;
+          }
+          void handleWindowAction('toggle-maximize');
+        }}
         style={{ backgroundColor: 'rgba(23, 26, 33, var(--steam-panel-alpha))' }}
-        className="backdrop-blur-md border-b border-[#2a3f5a]/70 sticky top-0 z-40"
+        className={`backdrop-blur-md border-b border-[#2a3f5a]/70 sticky top-0 z-40 select-none ${
+          isWindowsHost ? 'cursor-grab active:cursor-grabbing' : ''
+        }`}
       >
-        <div className="max-w-[740px] mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4 relative">
+        <div
+          className={`${
+            isWindowMaximized ? 'max-w-5xl' : 'max-w-[740px]'
+          } mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4 relative transition-[max-width] duration-200`}
+        >
           {/* Zone 1: Brand Wordmark */}
           <a
             href="#clock-section"
@@ -1907,6 +1984,45 @@ export default function App() {
                 />
               )}
             </button>
+
+            <span
+              className="w-px h-5 bg-[#2a3f5a]/80 mx-0.5 shrink-0"
+              aria-hidden="true"
+            />
+
+            <button
+              type="button"
+              onClick={() => void handleWindowAction('minimize')}
+              aria-label="Згорнути вікно"
+              title="Згорнути"
+              className="w-[34px] h-[38px] rounded flex items-center justify-center bg-[#1e252e] hover:bg-[#27303c] border border-[#2e3846] text-[#c7d5e0] hover:text-white transition-colors shrink-0 cursor-pointer"
+            >
+              <Minus className="w-4 h-4" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void handleWindowAction('toggle-maximize')}
+              aria-label={isWindowMaximized ? 'Відновити розмір' : 'Розгорнути'}
+              title={isWindowMaximized ? 'Відновити розмір' : 'Розгорнути'}
+              className="w-[34px] h-[38px] rounded flex items-center justify-center bg-[#1e252e] hover:bg-[#27303c] border border-[#2e3846] text-[#c7d5e0] hover:text-white transition-colors shrink-0 cursor-pointer"
+            >
+              {isWindowMaximized ? (
+                <Copy className="w-3.5 h-3.5" />
+              ) : (
+                <Square className="w-3.5 h-3.5" />
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void handleWindowAction('close')}
+              aria-label="Закрити програму"
+              title="Закрити"
+              className="w-[34px] h-[38px] rounded flex items-center justify-center bg-[#1e252e] hover:bg-[#cd412b] border border-[#2e3846] hover:border-[#cd412b] text-[#c7d5e0] hover:text-white transition-colors shrink-0 cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
           </div>
 
           {/* Smoothly Dropping Top-Right Settings Panel */}
@@ -2003,7 +2119,11 @@ export default function App() {
       </header>
 
       {/* Main Steam Client Workspace */}
-      <main className="max-w-[740px] mx-auto px-4 sm:px-6 py-5 sm:py-6 flex flex-col gap-5">
+      <main
+        className={`${
+          isWindowMaximized ? 'max-w-5xl' : 'max-w-[740px]'
+        } mx-auto px-4 sm:px-6 py-5 sm:py-6 flex flex-col gap-5 transition-[max-width] duration-200`}
+      >
         <LiveClockCard
           use24Hour={use24Hour}
           onToggle24Hour={handleToggle24Hour}

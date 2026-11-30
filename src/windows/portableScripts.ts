@@ -467,6 +467,12 @@ public static class ChronometerWin32 {
         public int Bottom;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    public struct POINT {
+        public int X;
+        public int Y;
+    }
+
     [DllImport("user32.dll")]
     public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
 
@@ -480,6 +486,9 @@ public static class ChronometerWin32 {
     public static extern bool IsWindowVisible(IntPtr hWnd);
 
     [DllImport("user32.dll")]
+    public static extern bool IsZoomed(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
     public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
 
     [DllImport("user32.dll")]
@@ -490,6 +499,70 @@ public static class ChronometerWin32 {
 
     [DllImport("user32.dll")]
     public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong);
+
+    [DllImport("user32.dll")]
+    public static extern bool GetCursorPos(out POINT lpPoint);
+
+    [DllImport("user32.dll")]
+    public static extern short GetAsyncKeyState(int vKey);
+
+    [DllImport("dwmapi.dll")]
+    public static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+
+    public static void MakeBorderless(IntPtr hWnd) {
+        if (hWnd == IntPtr.Zero) return;
+        const int GWL_STYLE = -16;
+        const int WS_CAPTION = 0x00C00000;
+        const int WS_THICKFRAME = 0x00040000;
+        const uint SWP_NOSIZE = 0x0001;
+        const uint SWP_NOMOVE = 0x0002;
+        const uint SWP_NOZORDER = 0x0004;
+        const uint SWP_NOACTIVATE = 0x0010;
+        const uint SWP_FRAMECHANGED = 0x0020;
+
+        int style = GetWindowLong(hWnd, GWL_STYLE);
+        int nextStyle = style & ~(WS_CAPTION | WS_THICKFRAME);
+        if (nextStyle != style) {
+            SetWindowLong(hWnd, GWL_STYLE, nextStyle);
+            SetWindowPos(hWnd, IntPtr.Zero, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        }
+        try {
+            int cornerPref = 2; // DWMWCP_ROUND on Windows 11
+            DwmSetWindowAttribute(hWnd, 33, ref cornerPref, sizeof(int));
+        } catch {}
+    }
+
+    public static void TrackDrag(IntPtr hWnd) {
+        if (hWnd == IntPtr.Zero) return;
+        POINT startCursor;
+        RECT startRect;
+        if (!GetCursorPos(out startCursor) || !GetWindowRect(hWnd, out startRect)) return;
+
+        const uint SWP_NOSIZE = 0x0001;
+        const uint SWP_NOZORDER = 0x0004;
+        const uint SWP_NOACTIVATE = 0x0010;
+        int lastX = startRect.Left;
+        int lastY = startRect.Top;
+
+        while ((GetAsyncKeyState(0x01) & 0x8000) != 0) {
+            POINT cur;
+            if (!GetCursorPos(out cur)) break;
+            int nx = startRect.Left + (cur.X - startCursor.X);
+            int ny = startRect.Top + (cur.Y - startCursor.Y);
+            if (nx != lastX || ny != lastY) {
+                lastX = nx;
+                lastY = ny;
+                SetWindowPos(hWnd, IntPtr.Zero, nx, ny, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            System.Threading.Thread.Sleep(10);
+        }
+    }
 
     public static IntPtr FindChronometerWindow() {
         IntPtr found = IntPtr.Zero;
@@ -513,6 +586,7 @@ public static class ChronometerWin32 {
 $script:AppHwnd = [IntPtr]::Zero
 $script:AlwaysOnTop = $false
 $script:CompactMode = $false
+$script:IsMaximized = $false
 $script:HiddenToTray = $false
 $script:ShouldExit = $false
 $script:NormalBounds = $null
@@ -520,8 +594,8 @@ $script:CompactBounds = $null
 
 function Get-ProportionalBounds {
     $wa = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
-    $w = [Math]::Min(780, [Math]::Max(460, $wa.Width - 32))
-    $h = [Math]::Min(880, [Math]::Max(520, $wa.Height - 32))
+    $w = [Math]::Min(760, [Math]::Max(460, $wa.Width - 32))
+    $h = [Math]::Min(860, [Math]::Max(520, $wa.Height - 32))
     $x = $wa.Left + [Math]::Max(0, [int](($wa.Width - $w) / 2))
     $y = $wa.Top + [Math]::Max(0, [int](($wa.Height - $h) / 2))
     return @{ X = $x; Y = $y; W = $w; H = $h }
@@ -529,8 +603,8 @@ function Get-ProportionalBounds {
 
 function Get-CompactCornerBounds {
     $wa = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
-    $w = [Math]::Min(386, [Math]::Max(340, $wa.Width - 24))
-    $h = [Math]::Min(276, [Math]::Max(230, $wa.Height - 24))
+    $w = [Math]::Min(356, [Math]::Max(336, $wa.Width - 24))
+    $h = [Math]::Min(344, [Math]::Max(304, $wa.Height - 24))
     $x = $wa.Right - $w - 16
     $y = $wa.Bottom - $h - 16
     return @{ X = $x; Y = $y; W = $w; H = $h }
@@ -591,7 +665,10 @@ function Apply-CompactWindowMode([bool]$compact) {
     }
 
     $script:CompactMode = $compact
+    $script:IsMaximized = $false
     if ($hwnd -eq [IntPtr]::Zero) { return }
+
+    [ChronometerWin32]::MakeBorderless($hwnd)
 
     $target = if ($compact) {
         if ($null -ne $script:CompactBounds) { $script:CompactBounds } else { Get-CompactCornerBounds }
@@ -602,6 +679,49 @@ function Apply-CompactWindowMode([bool]$compact) {
     $insertAfter = if ($script:AlwaysOnTop) { [IntPtr](-1) } else { [IntPtr](-2) }
     # SWP_SHOWWINDOW (0x0040)
     [ChronometerWin32]::SetWindowPos($hwnd, $insertAfter, [int]$target.X, [int]$target.Y, [int]$target.W, [int]$target.H, 0x0040) | Out-Null
+}
+
+function Invoke-WindowAction([string]$action) {
+    $hwnd = Get-AppWindowHandle
+    if ($hwnd -eq [IntPtr]::Zero) { return }
+
+    if ($action -eq "minimize") {
+        # SW_MINIMIZE = 6
+        [ChronometerWin32]::ShowWindow($hwnd, 6) | Out-Null
+    }
+    elseif ($action -eq "toggle-maximize") {
+        if ($script:CompactMode) {
+            Apply-CompactWindowMode $false
+            return
+        }
+        $wa = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+        if (-not $script:IsMaximized) {
+            $rect = New-Object ChronometerWin32+RECT
+            if ([ChronometerWin32]::GetWindowRect($hwnd, [ref]$rect)) {
+                $script:NormalBounds = @{
+                    X = $rect.Left
+                    Y = $rect.Top
+                    W = [Math]::Max(460, $rect.Right - $rect.Left)
+                    H = [Math]::Max(520, $rect.Bottom - $rect.Top)
+                }
+            }
+            $script:IsMaximized = $true
+            $insertAfter = if ($script:AlwaysOnTop) { [IntPtr](-1) } else { [IntPtr](-2) }
+            [ChronometerWin32]::SetWindowPos($hwnd, $insertAfter, $wa.Left, $wa.Top, $wa.Width, $wa.Height, 0x0040) | Out-Null
+        } else {
+            $script:IsMaximized = $false
+            $target = if ($null -ne $script:NormalBounds) { $script:NormalBounds } else { Get-ProportionalBounds }
+            $insertAfter = if ($script:AlwaysOnTop) { [IntPtr](-1) } else { [IntPtr](-2) }
+            [ChronometerWin32]::SetWindowPos($hwnd, $insertAfter, [int]$target.X, [int]$target.Y, [int]$target.W, [int]$target.H, 0x0040) | Out-Null
+        }
+    }
+    elseif ($action -eq "close") {
+        $script:ShouldExit = $true
+        $script:HiddenToTray = $false
+        if ($null -ne $script:browserProc -and -not $script:browserProc.HasExited) {
+            try { $script:browserProc.CloseMainWindow() | Out-Null } catch {}
+        }
+    }
 }
 
 function Hide-ToTray {
@@ -624,6 +744,7 @@ function Restore-FromTray {
     if ($hwnd -ne [IntPtr]::Zero) {
         # SW_RESTORE = 9
         [ChronometerWin32]::ShowWindow($hwnd, 9) | Out-Null
+        [ChronometerWin32]::MakeBorderless($hwnd)
         [ChronometerWin32]::SetForegroundWindow($hwnd) | Out-Null
         if ($script:AlwaysOnTop) {
             Apply-AlwaysOnTop $true
@@ -781,6 +902,7 @@ $script:browserProc = Open-AppWindow
 $asyncResult = $listener.BeginGetContext($null, $null)
 $lastHeartbeat = [DateTime]::UtcNow
 $windowAligned = $false
+$recheckFrameAt = $null
 
 try {
     while ($listener.IsListening -and -not $script:ShouldExit) {
@@ -788,11 +910,19 @@ try {
 
         if (-not $windowAligned) {
             $hwnd = Get-AppWindowHandle
-            if ($hwnd -ne [IntPtr]::Zero) {
+            if ($hwnd -ne [IntPtr]::Zero -and [ChronometerWin32]::IsWindowVisible($hwnd)) {
+                [ChronometerWin32]::MakeBorderless($hwnd)
                 $bounds = Get-ProportionalBounds
                 [ChronometerWin32]::SetWindowPos($hwnd, [IntPtr](-2), [int]$bounds.X, [int]$bounds.Y, [int]$bounds.W, [int]$bounds.H, 0x0040) | Out-Null
                 $windowAligned = $true
+                $recheckFrameAt = ([DateTime]::UtcNow).AddMilliseconds(500)
             }
+        } elseif ($null -ne $recheckFrameAt -and [DateTime]::UtcNow -ge $recheckFrameAt) {
+            $hwnd = Get-AppWindowHandle
+            if ($hwnd -ne [IntPtr]::Zero) {
+                [ChronometerWin32]::MakeBorderless($hwnd)
+            }
+            $recheckFrameAt = $null
         }
 
         if ($asyncResult.AsyncWaitHandle.WaitOne(60)) {
@@ -817,6 +947,7 @@ try {
                         autostart     = (Get-AutostartEnabled)
                         alwaysOnTop   = $script:AlwaysOnTop
                         compactMode   = $script:CompactMode
+                        isMaximized   = $script:IsMaximized
                         hiddenToTray  = $script:HiddenToTray
                         repo          = $cfg.repo
                         branch        = $cfg.branch
@@ -845,7 +976,44 @@ try {
                     Send-JsonResponse $response 200 @{
                         isWindowsHost = $true
                         compactMode   = $script:CompactMode
+                        isMaximized   = $script:IsMaximized
                     }
+                }
+                elseif ($rawPath -eq "/api/windows/window-action" -and $request.HttpMethod -eq "POST") {
+                    $reader = New-Object System.IO.StreamReader($request.InputStream, $request.ContentEncoding)
+                    $body = $reader.ReadToEnd()
+                    $reader.Close()
+                    $payload = $body | ConvertFrom-Json
+                    Invoke-WindowAction ([string]$payload.action)
+                    Send-JsonResponse $response 200 @{
+                        isWindowsHost = $true
+                        isMaximized   = $script:IsMaximized
+                    }
+                }
+                elseif ($rawPath -eq "/api/windows/drag-begin" -and $request.HttpMethod -eq "POST") {
+                    $hwnd = Get-AppWindowHandle
+                    if ($hwnd -ne [IntPtr]::Zero -and -not $script:IsMaximized) {
+                        [ChronometerWin32]::TrackDrag($hwnd)
+                        $rect = New-Object ChronometerWin32+RECT
+                        if ([ChronometerWin32]::GetWindowRect($hwnd, [ref]$rect)) {
+                            if ($script:CompactMode) {
+                                $script:CompactBounds = @{
+                                    X = $rect.Left
+                                    Y = $rect.Top
+                                    W = [Math]::Max(336, $rect.Right - $rect.Left)
+                                    H = [Math]::Max(304, $rect.Bottom - $rect.Top)
+                                }
+                            } else {
+                                $script:NormalBounds = @{
+                                    X = $rect.Left
+                                    Y = $rect.Top
+                                    W = [Math]::Max(460, $rect.Right - $rect.Left)
+                                    H = [Math]::Max(520, $rect.Bottom - $rect.Top)
+                                }
+                            }
+                        }
+                    }
+                    Send-JsonResponse $response 200 @{ ok = $true }
                 }
                 elseif ($rawPath -eq "/api/windows/tray" -and $request.HttpMethod -eq "POST") {
                     $reader = New-Object System.IO.StreamReader($request.InputStream, $request.ContentEncoding)

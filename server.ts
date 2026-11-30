@@ -98,6 +98,7 @@ async function startServer() {
       autostart: false,
       alwaysOnTop: false,
       compactMode: false,
+      isMaximized: false,
       hiddenToTray: false,
       repo: LOCKED_GITHUB_REPO_SLUG,
       branch: process.env.GITHUB_BRANCH ?? 'main',
