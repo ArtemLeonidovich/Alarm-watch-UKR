@@ -1884,9 +1884,7 @@ export default function App() {
 
   return (
     <div
-      className={`min-h-screen bg-[radial-gradient(ellipse_at_top,_#22354c_0%,_#171d25_55%,_#10151c_100%)] text-[#c7d5e0] ${
-        isWindowsHost ? 'border border-[#2a3f5a]/85' : ''
-      }`}
+      className="min-h-screen bg-[radial-gradient(ellipse_at_top,_#22354c_0%,_#171d25_55%,_#10151c_100%)] text-[#c7d5e0]"
     >
       {/* Steam Desktop Client Top Bar (Frameless Drag & Controls Area) */}
       <header

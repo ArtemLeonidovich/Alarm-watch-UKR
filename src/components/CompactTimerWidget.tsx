@@ -130,7 +130,7 @@ export const CompactTimerWidget = memo(function CompactTimerWidget({
       aria-label="Мінімізований інтерфейс Хронометр"
       className={`steam-panel text-[#c7d5e0] flex flex-col justify-between select-none ${
         isWindowsHost
-          ? 'w-full min-h-screen rounded-none border border-[#2a3f5a]/85'
+          ? 'w-full min-h-screen rounded-none'
           : 'w-[348px] max-w-[calc(100vw-1.5rem)] rounded-md border border-[#2a3f5a] shadow-2xl shadow-black/70 overflow-hidden'
       }`}
     >

@@ -1,3 +1,3 @@
 // Автоматично синхронізується при кожній правці коду
-export const APP_VERSION = '1.1.3';
-export const SOURCE_FINGERPRINT = 'e58734235b8ee8a1';
+export const APP_VERSION = '1.1.6';
+export const SOURCE_FINGERPRINT = '97409a9690793c57';
