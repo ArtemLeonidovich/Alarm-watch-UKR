@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Volume2, VolumeX } from 'lucide-react';
+import { Settings, Volume2, VolumeX } from 'lucide-react';
+import { AnimatePresence, motion } from 'motion/react';
 import { CountdownInstrument } from './components/CountdownInstrument';
 import { AssistantClientAction } from './components/GeminiVoiceAssistantBar';
 import { LiveClockCard } from './components/LiveClockCard';
@@ -56,15 +57,10 @@ const DEFAULT_SOUND_SETTINGS: SoundSettings = {
   loopUntilStopped: true,
 };
 
-type NavSection =
-  | 'clock-section'
-  | 'timer-section'
-  | 'presets-section'
-  | 'sound-section'
-  | 'settings-section';
-
 export default function App() {
-  const [activeNav, setActiveNav] = useState<NavSection>('clock-section');
+  const [isSettingsMenuOpen, setIsSettingsMenuOpen] = useState<boolean>(false);
+  const settingsDropdownRef = useRef<HTMLDivElement | null>(null);
+  const settingsButtonRef = useRef<HTMLButtonElement | null>(null);
   const [openSettingsSections, setOpenSettingsSections] = useState<
     Record<SettingsDropdownId, boolean>
   >({
@@ -1395,48 +1391,61 @@ export default function App() {
     }));
   }, []);
 
-  const handleNavClick = (sectionId: NavSection) => {
-    setActiveNav(sectionId);
-    if (sectionId === 'presets-section') {
-      setOpenSettingsSections((prev) => ({ ...prev, presets: true }));
-    } else if (sectionId === 'sound-section') {
-      setOpenSettingsSections((prev) => ({ ...prev, sound: true }));
-    }
-    window.requestAnimationFrame(() => {
-      const target = document.getElementById(sectionId);
-      if (target) {
-        target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  useEffect(() => {
+    if (!isSettingsMenuOpen) return;
+
+    const handlePointerDown = (event: MouseEvent) => {
+      const target = event.target as Node | null;
+      if (!target) return;
+      if (
+        settingsDropdownRef.current?.contains(target) ||
+        settingsButtonRef.current?.contains(target)
+      ) {
+        return;
       }
-    });
-  };
+      setIsSettingsMenuOpen(false);
+    };
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setIsSettingsMenuOpen(false);
+      }
+    };
+
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [isSettingsMenuOpen]);
+
+  const hasUpdateAvailable = Boolean(
+    updateCheckResult &&
+      installedSha &&
+      updateCheckResult.latestSha !== installedSha
+  );
 
   const allPresets = useMemo(
     () => [...DEFAULT_TIMER_PRESETS, ...customPresets],
     [customPresets]
   );
 
-  const navItems: { id: NavSection; label: string }[] = [
-    { id: 'clock-section', label: 'Годинник' },
-    { id: 'timer-section', label: 'Таймер' },
-    { id: 'presets-section', label: 'Інтервали' },
-    { id: 'sound-section', label: 'Сповіщення' },
-    { id: 'settings-section', label: 'Налаштування' },
-  ];
-
   return (
     <div className="min-h-screen bg-[radial-gradient(ellipse_at_top,_#22354c_0%,_#171d25_55%,_#10151c_100%)] text-[#c7d5e0]">
       {/* Steam Desktop Client Top Bar */}
       <header
         style={{ backgroundColor: 'rgba(23, 26, 33, var(--steam-panel-alpha))' }}
-        className="backdrop-blur-md border-b border-[#2a3f5a]/70 sticky top-0 z-30"
+        className="backdrop-blur-md border-b border-[#2a3f5a]/70 sticky top-0 z-40"
       >
-        <div className="max-w-4xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-8">
+        <div className="max-w-4xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-6 relative">
           {/* Zone 1: Brand Wordmark */}
           <a
             href="#clock-section"
             onClick={(e) => {
               e.preventDefault();
-              handleNavClick('clock-section');
+              setIsSettingsMenuOpen(false);
+              window.scrollTo({ top: 0, behavior: 'smooth' });
             }}
             className="flex items-center gap-2.5 font-display text-lg font-bold tracking-wide text-[#f3f4f6] hover:text-white whitespace-nowrap shrink-0"
           >
@@ -1453,35 +1462,8 @@ export default function App() {
             <span>Хронометр</span>
           </a>
 
-          {/* Zone 2: Clean Single-Line Steam Navigation Links */}
-          <nav
-            aria-label="Розділи"
-            className="hidden md:flex items-center gap-6 h-full"
-          >
-            {navItems.map((item) => {
-              const isActive = activeNav === item.id;
-              return (
-                <a
-                  key={item.id}
-                  href={`#${item.id}`}
-                  onClick={(e) => {
-                    e.preventDefault();
-                    handleNavClick(item.id);
-                  }}
-                  className={`h-full flex items-center text-sm font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 ${
-                    isActive
-                      ? 'border-[#1a9fff] text-[#66c0f4]'
-                      : 'border-transparent text-[#b8bcbf] hover:text-white'
-                  }`}
-                >
-                  {item.label}
-                </a>
-              );
-            })}
-          </nav>
-
-          {/* Zone 3: Single Primary Header Action */}
-          <div className="flex items-center shrink-0">
+          {/* Zone 2: Sound Mute + Top-Right Settings Dropdown Icon */}
+          <div className="flex items-center gap-2.5 shrink-0">
             <button
               type="button"
               onClick={() =>
@@ -1499,16 +1481,134 @@ export default function App() {
               {soundSettings.enabled ? (
                 <>
                   <Volume2 className="w-4 h-4" />
-                  <span>Звук увімк.</span>
+                  <span className="hidden sm:inline">Звук увімк.</span>
                 </>
               ) : (
                 <>
                   <VolumeX className="w-4 h-4" />
-                  <span>Без звуку</span>
+                  <span className="hidden sm:inline">Без звуку</span>
                 </>
               )}
             </button>
+
+            <button
+              ref={settingsButtonRef}
+              type="button"
+              onClick={() => setIsSettingsMenuOpen((prev) => !prev)}
+              aria-label="Налаштування"
+              aria-expanded={isSettingsMenuOpen}
+              aria-controls="top-settings-dropdown"
+              title="Налаштування"
+              className={`relative w-[38px] h-[38px] rounded flex items-center justify-center border transition-colors shrink-0 cursor-pointer ${
+                isSettingsMenuOpen
+                  ? 'bg-[#2a475e] border-[#66c0f4]/70 text-white'
+                  : 'bg-[#1e252e] hover:bg-[#27303c] border-[#2e3846] text-[#c7d5e0] hover:text-white'
+              }`}
+            >
+              <Settings
+                className={`w-4 h-4 transition-transform duration-300 ${
+                  isSettingsMenuOpen ? 'rotate-45 text-[#66c0f4]' : ''
+                }`}
+              />
+              {hasUpdateAvailable && (
+                <span
+                  className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-[#8ed629]"
+                  aria-hidden="true"
+                />
+              )}
+            </button>
           </div>
+
+          {/* Smoothly Dropping Top-Right Settings Panel */}
+          <AnimatePresence>
+            {isSettingsMenuOpen && (
+              <motion.div
+                key="settings-backdrop"
+                aria-hidden="true"
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                exit={{ opacity: 0 }}
+                transition={{ duration: 0.24, ease: 'easeOut' }}
+                onClick={() => setIsSettingsMenuOpen(false)}
+                className="fixed inset-0 top-16 bg-black/35 backdrop-blur-[1.5px] z-30"
+              />
+            )}
+            {isSettingsMenuOpen && (
+              <motion.div
+                key="settings-panel"
+                id="top-settings-dropdown"
+                ref={settingsDropdownRef}
+                initial={{
+                  opacity: 0,
+                  y: -14,
+                  clipPath: 'inset(0% 0% 100% 0% round 6px)',
+                }}
+                animate={{
+                  opacity: 1,
+                  y: 0,
+                  clipPath: 'inset(0% 0% 0% 0% round 6px)',
+                }}
+                exit={{
+                  opacity: 0,
+                  y: -10,
+                  clipPath: 'inset(0% 0% 100% 0% round 6px)',
+                }}
+                transition={{
+                  duration: 0.34,
+                  ease: [0.16, 1, 0.3, 1],
+                }}
+                style={{ transformOrigin: 'top right' }}
+                className="absolute right-4 sm:right-6 top-[calc(100%+0.5rem)] w-[calc(100vw-2rem)] sm:w-[620px] max-h-[calc(100vh-5.5rem)] overflow-y-auto rounded-md shadow-2xl shadow-black/70 z-40 will-change-[transform,opacity,clip-path]"
+              >
+                <SettingsDropdownPanel
+                  openSections={openSettingsSections}
+                  onToggleSection={handleToggleSettingsSection}
+                  onClose={() => setIsSettingsMenuOpen(false)}
+                  presets={allPresets}
+                  activeDurationSeconds={activeTimer.initialSeconds}
+                  isTimerRunning={
+                    activeTimer.status === 'running' ||
+                    activeTimer.status === 'paused'
+                  }
+                  onSelectPreset={handleSelectPreset}
+                  onAddCustomPreset={handleAddCustomPreset}
+                  onDeleteCustomPreset={handleDeleteCustomPreset}
+                  soundSettings={soundSettings}
+                  customSoundMeta={customSoundMeta}
+                  previewingPresetId={previewingPresetId}
+                  notificationPermission={notificationPermission}
+                  onUpdateSoundSettings={handleUpdateSoundSettings}
+                  onToggleTestSound={handleToggleTestSound}
+                  onUploadCustomMp3={handleUploadCustomMp3}
+                  onDeleteCustomMp3={handleDeleteCustomMp3}
+                  onRequestNotifications={handleRequestNotifications}
+                  uiScale={uiScale}
+                  uiTransparency={uiTransparency}
+                  onChangeScale={setUiScale}
+                  onChangeTransparency={setUiTransparency}
+                  onResetAppearance={handleResetAppearance}
+                  appVersion={appVersion}
+                  autoUpdateEnabled={autoUpdateEnabled}
+                  installedSha={installedSha}
+                  isCheckingUpdate={isCheckingUpdate}
+                  isUpdatingApp={isUpdatingApp}
+                  updateCheckResult={updateCheckResult}
+                  updateStatusMessage={updateStatusMessage}
+                  updateError={updateError}
+                  hasUpdateAvailable={hasUpdateAvailable}
+                  onToggleAutoUpdate={handleToggleAutoUpdate}
+                  onCheckForUpdates={handleCheckForUpdatesClick}
+                  onApplyUpdate={handleApplyUpdate}
+                  isWindowsHost={isWindowsHost}
+                  autostartEnabled={autostartEnabled}
+                  autostartLoading={autostartLoading}
+                  githubRepo={LOCKED_GITHUB_REPO_SLUG}
+                  githubBranch={githubBranch}
+                  onToggleLiveAutostart={handleToggleLiveAutostart}
+                />
+              </motion.div>
+            )}
+          </AnimatePresence>
         </div>
       </header>
 
@@ -1543,55 +1643,6 @@ export default function App() {
           onUpdateQuickAddOption={handleUpdateQuickAddOption}
           onDeleteQuickAddOption={handleDeleteQuickAddOption}
           onResetQuickAddOptions={handleResetQuickAddOptions}
-        />
-
-        <SettingsDropdownPanel
-          openSections={openSettingsSections}
-          onToggleSection={handleToggleSettingsSection}
-          presets={allPresets}
-          activeDurationSeconds={activeTimer.initialSeconds}
-          isTimerRunning={
-            activeTimer.status === 'running' || activeTimer.status === 'paused'
-          }
-          onSelectPreset={handleSelectPreset}
-          onAddCustomPreset={handleAddCustomPreset}
-          onDeleteCustomPreset={handleDeleteCustomPreset}
-          soundSettings={soundSettings}
-          customSoundMeta={customSoundMeta}
-          previewingPresetId={previewingPresetId}
-          notificationPermission={notificationPermission}
-          onUpdateSoundSettings={handleUpdateSoundSettings}
-          onToggleTestSound={handleToggleTestSound}
-          onUploadCustomMp3={handleUploadCustomMp3}
-          onDeleteCustomMp3={handleDeleteCustomMp3}
-          onRequestNotifications={handleRequestNotifications}
-          uiScale={uiScale}
-          uiTransparency={uiTransparency}
-          onChangeScale={setUiScale}
-          onChangeTransparency={setUiTransparency}
-          onResetAppearance={handleResetAppearance}
-          appVersion={appVersion}
-          autoUpdateEnabled={autoUpdateEnabled}
-          installedSha={installedSha}
-          isCheckingUpdate={isCheckingUpdate}
-          isUpdatingApp={isUpdatingApp}
-          updateCheckResult={updateCheckResult}
-          updateStatusMessage={updateStatusMessage}
-          updateError={updateError}
-          hasUpdateAvailable={Boolean(
-            updateCheckResult &&
-              installedSha &&
-              updateCheckResult.latestSha !== installedSha
-          )}
-          onToggleAutoUpdate={handleToggleAutoUpdate}
-          onCheckForUpdates={handleCheckForUpdatesClick}
-          onApplyUpdate={handleApplyUpdate}
-          isWindowsHost={isWindowsHost}
-          autostartEnabled={autostartEnabled}
-          autostartLoading={autostartLoading}
-          githubRepo={LOCKED_GITHUB_REPO_SLUG}
-          githubBranch={githubBranch}
-          onToggleLiveAutostart={handleToggleLiveAutostart}
         />
       </main>
     </div>

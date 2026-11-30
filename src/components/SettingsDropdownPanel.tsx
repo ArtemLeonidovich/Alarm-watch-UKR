@@ -1,4 +1,5 @@
 import { ReactNode, memo } from 'react';
+import { AnimatePresence, motion } from 'motion/react';
 import {
   ChevronDown,
   Clock,
@@ -7,6 +8,7 @@ import {
   Settings,
   SlidersHorizontal,
   Volume2,
+  X,
 } from 'lucide-react';
 import {
   SOUND_PRESETS,
@@ -33,6 +35,7 @@ export type SettingsDropdownId =
 interface SettingsDropdownPanelProps {
   openSections: Record<SettingsDropdownId, boolean>;
   onToggleSection: (id: SettingsDropdownId) => void;
+  onClose?: () => void;
   // Presets
   presets: TimerPreset[];
   activeDurationSeconds: number;
@@ -110,7 +113,7 @@ function SettingsDropdownRow({
         aria-expanded={isOpen}
         aria-controls={contentId}
         onClick={() => onToggle(id)}
-        className={`w-full min-h-[54px] px-5 py-3.5 flex items-center justify-between gap-4 text-left transition-colors cursor-pointer ${
+        className={`w-full min-h-[52px] px-5 py-3 flex items-center justify-between gap-4 text-left transition-colors cursor-pointer ${
           isOpen
             ? 'bg-[#1b2b3d]/70 text-white'
             : 'hover:bg-[#192636]/75 text-[#e2e8f0]'
@@ -139,14 +142,23 @@ function SettingsDropdownRow({
         </div>
       </button>
 
-      {isOpen && (
-        <div
-          id={contentId}
-          className="px-5 pb-5 pt-3 bg-[#101822]/45 border-t border-[#233346]/70"
-        >
-          {children}
-        </div>
-      )}
+      <AnimatePresence initial={false}>
+        {isOpen && (
+          <motion.div
+            id={contentId}
+            initial={{ height: 0, opacity: 0 }}
+            animate={{ height: 'auto', opacity: 1 }}
+            exit={{ height: 0, opacity: 0 }}
+            transition={{
+              height: { duration: 0.28, ease: [0.16, 1, 0.3, 1] },
+              opacity: { duration: 0.22, ease: 'easeOut' },
+            }}
+            className="overflow-hidden border-t border-[#233346]/70 bg-[#101822]/45"
+          >
+            <div className="px-5 pb-5 pt-3.5">{children}</div>
+          </motion.div>
+        )}
+      </AnimatePresence>
     </div>
   );
 }
@@ -154,6 +166,7 @@ function SettingsDropdownRow({
 export const SettingsDropdownPanel = memo(function SettingsDropdownPanel({
   openSections,
   onToggleSection,
+  onClose,
   presets,
   activeDurationSeconds,
   isTimerRunning,
@@ -219,16 +232,28 @@ export const SettingsDropdownPanel = memo(function SettingsDropdownPanel({
       aria-label="Налаштування"
       className="rounded-md steam-panel border border-[#2a3f5a] shadow-lg shadow-black/25 overflow-hidden"
     >
-      <div className="px-5 py-4 border-b border-[#2a3f5a]/80 flex items-center justify-between gap-4">
+      <div className="px-5 py-3.5 border-b border-[#2a3f5a]/80 flex items-center justify-between gap-4 bg-[#171d25]/90">
         <div className="flex items-center gap-2.5 min-w-0">
           <Settings className="w-5 h-5 text-[#66c0f4] shrink-0" />
           <h2 className="font-display text-base font-semibold tracking-tight text-[#f3f4f6]">
             Налаштування
           </h2>
         </div>
-        <span className="text-xs text-[#8f98a0] font-mono tabular-nums whitespace-nowrap shrink-0">
-          Версія {appVersion}
-        </span>
+        <div className="flex items-center gap-3 shrink-0">
+          <span className="text-xs text-[#8f98a0] font-mono tabular-nums whitespace-nowrap">
+            Версія {appVersion}
+          </span>
+          {onClose && (
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Закрити налаштування"
+              className="w-7 h-7 rounded flex items-center justify-center text-[#8f98a0] hover:text-white hover:bg-[#2a475e]/60 transition-colors cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          )}
+        </div>
       </div>
 
       <div className="divide-y divide-[#2a3f5a]/70">
