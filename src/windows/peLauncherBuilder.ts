@@ -86,7 +86,7 @@ export function buildChronometerExe(): Buffer {
   const strRelPs1Offset = pushRdata(encodeUtf16LeNull('app\\host.ps1'), 2);
   const strCmdPrefixOffset = pushRdata(
     encodeUtf16LeNull(
-      'powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "'
+      'powershell.exe -STA -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "'
     ),
     2
   );

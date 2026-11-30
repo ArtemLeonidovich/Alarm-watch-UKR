@@ -142,7 +142,9 @@ export const CompactTimerWidget = memo(function CompactTimerWidget({
           if ((e.target as HTMLElement)?.closest('button')) return;
           onStartWindowDrag?.();
         }}
-        className="px-3 py-2 border-b border-[#2a3f5a]/80 bg-[#171a21]/95 flex items-center justify-between gap-2 cursor-grab active:cursor-grabbing"
+        className={`px-3 py-2 border-b border-[#2a3f5a]/80 bg-[#171a21]/95 flex items-center justify-between gap-2 cursor-grab active:cursor-grabbing ${
+          isWindowsHost ? 'app-drag-region' : ''
+        }`}
       >
         <div className="flex items-center gap-1.5 min-w-0">
           <GripHorizontal
@@ -161,7 +163,9 @@ export const CompactTimerWidget = memo(function CompactTimerWidget({
         </div>
 
         <div
-          className="flex items-center gap-1 shrink-0"
+          className={`flex items-center gap-1 shrink-0 ${
+            isWindowsHost ? 'app-no-drag' : ''
+          }`}
           onPointerDown={(e) => e.stopPropagation()}
           onMouseDown={(e) => e.stopPropagation()}
         >

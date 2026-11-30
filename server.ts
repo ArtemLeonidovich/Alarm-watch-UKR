@@ -238,6 +238,16 @@ async function startServer() {
         zip.file(`Chronometer/app/dist/${normalized}`, fileData);
       }
 
+      const webview2Dir = path.resolve(__dirname, 'src', 'windows', 'webview2');
+      if (fs.existsSync(webview2Dir)) {
+        const wvFiles = collectFilesRecursively(webview2Dir, webview2Dir);
+        for (const relPath of wvFiles) {
+          const fileData = fs.readFileSync(path.join(webview2Dir, relPath));
+          const normalized = relPath.split(path.sep).join('/');
+          zip.file(`Chronometer/app/webview2/${normalized}`, fileData);
+        }
+      }
+
       zip.file('Chronometer/Chronometer.exe', buildChronometerExe());
       zip.file(
         'Chronometer/app/host.ps1',

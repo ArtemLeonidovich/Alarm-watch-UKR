@@ -19,6 +19,14 @@ export function buildHostPs1(defaults: WindowsHostDefaults): string {
   return `\uFEFF$ErrorActionPreference = "Stop"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
+if ([System.Threading.Thread]::CurrentThread.GetApartmentState() -ne [System.Threading.ApartmentState]::STA) {
+    $selfScript = $MyInvocation.MyCommand.Path
+    if (-not [string]::IsNullOrWhiteSpace($selfScript)) {
+        Start-Process -FilePath "powershell.exe" -ArgumentList @("-STA", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", ('"' + $selfScript + '"')) | Out-Null
+        exit 0
+    }
+}
+
 $Port = 47821
 $BaseUrl = "http://127.0.0.1:$Port/"
 $AppDir = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -512,6 +520,15 @@ public static class ChronometerWin32 {
     [DllImport("user32.dll")]
     public static extern short GetAsyncKeyState(int vKey);
 
+    [DllImport("user32.dll")]
+    public static extern bool ReleaseCapture();
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr SendMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    public static extern IntPtr LoadLibrary(string lpFileName);
+
     [DllImport("dwmapi.dll")]
     public static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
 
@@ -584,6 +601,7 @@ public static class ChronometerWin32 {
 }
 
 $script:AppHwnd = [IntPtr]::Zero
+$script:ShellForm = $null
 $script:AlwaysOnTop = $false
 $script:CompactMode = $false
 $script:IsMaximized = $false
@@ -591,6 +609,7 @@ $script:HiddenToTray = $false
 $script:ShouldExit = $false
 $script:NormalBounds = $null
 $script:CompactBounds = $null
+$script:UseFallbackEdge = $false
 
 function Get-ProportionalBounds {
     $wa = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
@@ -610,7 +629,363 @@ function Get-CompactCornerBounds {
     return @{ X = $x; Y = $y; W = $w; H = $h }
 }
 
+function Get-WebViewArchFolder {
+    if ([Environment]::Is64BitProcess) {
+        if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { return "win-arm64" }
+        return "win-x64"
+    }
+    return "win-x86"
+}
+
+function Ensure-WebView2Assemblies {
+    $archFolder = Get-WebViewArchFolder
+    $candidateRoots = @(
+        (Join-Path $AppDir "webview2"),
+        (Join-Path $AppDir "runtime\\webview2")
+    )
+
+    foreach ($root in $candidateRoots) {
+        $coreDll = Join-Path $root "Microsoft.Web.WebView2.Core.dll"
+        $winFormsDll = Join-Path $root "Microsoft.Web.WebView2.WinForms.dll"
+        $loaderDll = Join-Path $root "runtimes\\$archFolder\\native\\WebView2Loader.dll"
+        if ((Test-Path $coreDll -PathType Leaf) -and (Test-Path $winFormsDll -PathType Leaf) -and (Test-Path $loaderDll -PathType Leaf)) {
+            return @{
+                Root        = $root
+                CoreDll     = $coreDll
+                WinFormsDll = $winFormsDll
+                LoaderDll   = $loaderDll
+                LoaderDir   = (Split-Path -Parent $loaderDll)
+            }
+        }
+    }
+
+    # Bootstrap WebView2 WinForms assemblies from official NuGet if missing
+    $targetRoot = Join-Path $AppDir "runtime\\webview2"
+    $tempZip = Join-Path $env:TEMP ("chronometer-wv2-" + [Guid]::NewGuid().ToString("N") + ".zip")
+    $tempExtract = Join-Path $env:TEMP ("chronometer-wv2-ext-" + [Guid]::NewGuid().ToString("N"))
+
+    try {
+        if (-not (Test-Path $targetRoot)) {
+            New-Item -ItemType Directory -Path $targetRoot -Force | Out-Null
+        }
+        $pkgUrl = "https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/1.0.4191.47/microsoft.web.webview2.1.0.4191.47.nupkg"
+        Download-FileWithWebClient $pkgUrl $tempZip
+        Expand-Archive -Path $tempZip -DestinationPath $tempExtract -Force
+
+        Copy-Item -Path (Join-Path $tempExtract "lib\\net462\\Microsoft.Web.WebView2.Core.dll") -Destination (Join-Path $targetRoot "Microsoft.Web.WebView2.Core.dll") -Force
+        Copy-Item -Path (Join-Path $tempExtract "lib\\net462\\Microsoft.Web.WebView2.WinForms.dll") -Destination (Join-Path $targetRoot "Microsoft.Web.WebView2.WinForms.dll") -Force
+
+        foreach ($arch in @("win-x64", "win-x86", "win-arm64")) {
+            $srcLoader = Join-Path $tempExtract "runtimes\\$arch\\native\\WebView2Loader.dll"
+            if (Test-Path $srcLoader -PathType Leaf) {
+                $dstDir = Join-Path $targetRoot "runtimes\\$arch\\native"
+                if (-not (Test-Path $dstDir)) {
+                    New-Item -ItemType Directory -Path $dstDir -Force | Out-Null
+                }
+                Copy-Item -Path $srcLoader -Destination (Join-Path $dstDir "WebView2Loader.dll") -Force
+            }
+        }
+
+        $coreDll = Join-Path $targetRoot "Microsoft.Web.WebView2.Core.dll"
+        $winFormsDll = Join-Path $targetRoot "Microsoft.Web.WebView2.WinForms.dll"
+        $loaderDll = Join-Path $targetRoot "runtimes\\$archFolder\\native\\WebView2Loader.dll"
+        return @{
+            Root        = $targetRoot
+            CoreDll     = $coreDll
+            WinFormsDll = $winFormsDll
+            LoaderDll   = $loaderDll
+            LoaderDir   = (Split-Path -Parent $loaderDll)
+        }
+    } finally {
+        if (Test-Path $tempZip) { Remove-Item -Path $tempZip -Force -ErrorAction SilentlyContinue }
+        if (Test-Path $tempExtract) { Remove-Item -Path $tempExtract -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+}
+
+function Initialize-WebViewHostType {
+    $wv = Ensure-WebView2Assemblies
+    [ChronometerWin32]::LoadLibrary($wv.LoaderDll) | Out-Null
+    $env:PATH = "$($wv.LoaderDir);$env:PATH"
+    [System.Reflection.Assembly]::LoadFrom($wv.CoreDll) | Out-Null
+    [System.Reflection.Assembly]::LoadFrom($wv.WinFormsDll) | Out-Null
+
+    try {
+        [Microsoft.Web.WebView2.Core.CoreWebView2Environment]::SetLoaderDllFolderPath($wv.LoaderDir)
+    } catch {}
+
+    # Throws WebView2RuntimeNotFoundException if WebView2 Runtime is missing on system
+    $runtimeVersion = [Microsoft.Web.WebView2.Core.CoreWebView2Environment]::GetAvailableBrowserVersionString()
+    if ([string]::IsNullOrWhiteSpace($runtimeVersion)) {
+        throw "WebView2 Runtime not found."
+    }
+
+    if (-not ("ChronometerShellForm" -as [type])) {
+        $refAssemblies = @(
+            "System.dll",
+            "System.Core.dll",
+            "System.Drawing.dll",
+            "System.Windows.Forms.dll",
+            $wv.CoreDll,
+            $wv.WinFormsDll
+        )
+        Add-Type -ReferencedAssemblies $refAssemblies -TypeDefinition @"
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.IO;
+using System.Net;
+using System.Runtime.InteropServices;
+using System.Threading.Tasks;
+using System.Windows.Forms;
+using Microsoft.Web.WebView2.Core;
+using Microsoft.Web.WebView2.WinForms;
+
+public class ChronometerShellForm : Form {
+    public WebView2 WebView;
+    public bool IsMaximizedMode;
+    public bool IsCompactMode;
+    public Action OnCaptionDoubleClick;
+    public Action<string> OnWebViewFailed;
+
+    private string _startUrl;
+    private string _userDataFolder;
+
+    [DllImport("user32.dll")]
+    private static extern bool ReleaseCapture();
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr SendMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+
+    public ChronometerShellForm(string startUrl, string userDataFolder) {
+        _startUrl = startUrl;
+        _userDataFolder = userDataFolder;
+
+        this.FormBorderStyle = FormBorderStyle.None;
+        this.StartPosition = FormStartPosition.Manual;
+        this.BackColor = Color.FromArgb(255, 23, 29, 37);
+        this.Padding = new Padding(2);
+        this.Text = "Хронометр";
+        this.ShowInTaskbar = true;
+        this.MinimumSize = new Size(336, 304);
+        this.SetStyle(ControlStyles.ResizeRedraw, true);
+
+        this.WebView = new WebView2();
+        this.WebView.Dock = DockStyle.Fill;
+        this.WebView.DefaultBackgroundColor = Color.FromArgb(255, 23, 29, 37);
+        this.Controls.Add(this.WebView);
+    }
+
+    protected override void OnHandleCreated(EventArgs e) {
+        base.OnHandleCreated(e);
+        try {
+            int cornerPref = 2; // DWMWCP_ROUND on Windows 11
+            DwmSetWindowAttribute(this.Handle, 33, ref cornerPref, sizeof(int));
+        } catch {}
+    }
+
+    protected override void OnShown(EventArgs e) {
+        base.OnShown(e);
+        InitializeWebViewAsync();
+    }
+
+    private void InitializeWebViewAsync() {
+        TaskScheduler uiScheduler = TaskScheduler.FromCurrentSynchronizationContext();
+        CoreWebView2Environment.CreateAsync(null, _userDataFolder).ContinueWith(delegate(Task<CoreWebView2Environment> envTask) {
+            if (envTask.IsFaulted || envTask.IsCanceled) {
+                if (OnWebViewFailed != null) {
+                    OnWebViewFailed(envTask.Exception != null ? envTask.Exception.ToString() : "WebView2 environment failed");
+                }
+                return;
+            }
+            this.WebView.EnsureCoreWebView2Async(envTask.Result).ContinueWith(delegate(Task initTask) {
+                if (initTask.IsFaulted || initTask.IsCanceled || this.WebView.CoreWebView2 == null) {
+                    if (OnWebViewFailed != null) {
+                        OnWebViewFailed(initTask.Exception != null ? initTask.Exception.ToString() : "WebView2 initialization failed");
+                    }
+                    return;
+                }
+                CoreWebView2Settings settings = this.WebView.CoreWebView2.Settings;
+                settings.IsNonClientRegionSupportEnabled = true;
+                settings.AreDefaultContextMenusEnabled = false;
+                settings.IsStatusBarEnabled = false;
+                settings.AreDevToolsEnabled = false;
+                settings.IsZoomControlEnabled = false;
+
+                this.WebView.CoreWebView2.PermissionRequested += delegate(object sender, CoreWebView2PermissionRequestedEventArgs args) {
+                    if (args.PermissionKind == CoreWebView2PermissionKind.Microphone) {
+                        args.State = CoreWebView2PermissionState.Allow;
+                    }
+                };
+
+                this.WebView.CoreWebView2.NewWindowRequested += delegate(object sender, CoreWebView2NewWindowRequestedEventArgs args) {
+                    if (!string.IsNullOrEmpty(args.Uri)) {
+                        try {
+                            Process.Start(new ProcessStartInfo(args.Uri) { UseShellExecute = true });
+                        } catch {}
+                        args.Handled = true;
+                    }
+                };
+
+                this.WebView.CoreWebView2.WebMessageReceived += delegate(object sender, CoreWebView2WebMessageReceivedEventArgs args) {
+                    try {
+                        string msg = args.TryGetWebMessageAsString();
+                        if (msg == "drag-begin" && !this.IsMaximizedMode) {
+                            BeginNativeDrag();
+                        }
+                    } catch {}
+                };
+
+                this.WebView.CoreWebView2.Navigate(_startUrl);
+            }, uiScheduler);
+        }, uiScheduler);
+    }
+
+    public void BeginNativeDrag() {
+        if (!this.IsMaximizedMode) {
+            ReleaseCapture();
+            SendMessage(this.Handle, 0xA1, (IntPtr)2, IntPtr.Zero);
+        }
+    }
+
+    public void PostWindowState(bool isMaximized, bool alwaysOnTop, bool compactMode) {
+        try {
+            if (this.WebView != null && this.WebView.CoreWebView2 != null) {
+                string json = string.Format(
+                    "{{\\"type\\":\\"window-state\\",\\"isMaximized\\":{0},\\"alwaysOnTop\\":{1},\\"compactMode\\":{2}}}",
+                    isMaximized ? "true" : "false",
+                    alwaysOnTop ? "true" : "false",
+                    compactMode ? "true" : "false"
+                );
+                this.WebView.CoreWebView2.PostWebMessageAsJson(json);
+            }
+        } catch {}
+    }
+
+    protected override void WndProc(ref Message m) {
+        const int WM_NCHITTEST = 0x0084;
+        const int WM_NCLBUTTONDBLCLK = 0x00A3;
+        const int HTCAPTION = 2;
+
+        if (m.Msg == WM_NCLBUTTONDBLCLK && m.WParam == (IntPtr)HTCAPTION) {
+            if (OnCaptionDoubleClick != null) {
+                OnCaptionDoubleClick();
+            }
+            return;
+        }
+
+        if (m.Msg == WM_NCHITTEST && !this.IsMaximizedMode && !this.IsCompactMode) {
+            base.WndProc(ref m);
+            if ((int)m.Result == 1) {
+                int lp = unchecked((int)m.LParam.ToInt64());
+                short sx = (short)(lp & 0xFFFF);
+                short sy = (short)((lp >> 16) & 0xFFFF);
+                Point pt = this.PointToClient(new Point(sx, sy));
+                const int grip = 5;
+                bool left = pt.X <= grip;
+                bool right = pt.X >= this.ClientSize.Width - grip;
+                bool top = pt.Y <= grip;
+                bool bottom = pt.Y >= this.ClientSize.Height - grip;
+
+                if (top && left) m.Result = (IntPtr)13;
+                else if (top && right) m.Result = (IntPtr)14;
+                else if (bottom && left) m.Result = (IntPtr)16;
+                else if (bottom && right) m.Result = (IntPtr)17;
+                else if (left) m.Result = (IntPtr)10;
+                else if (right) m.Result = (IntPtr)11;
+                else if (top) m.Result = (IntPtr)12;
+                else if (bottom) m.Result = (IntPtr)15;
+            }
+            return;
+        }
+
+        base.WndProc(ref m);
+    }
+}
+
+public static class ChronometerHttpBridge {
+    private static readonly Dictionary<string, string> MimeMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) {
+        { ".html", "text/html; charset=utf-8" },
+        { ".js", "application/javascript; charset=utf-8" },
+        { ".mjs", "application/javascript; charset=utf-8" },
+        { ".css", "text/css; charset=utf-8" },
+        { ".json", "application/json; charset=utf-8" },
+        { ".svg", "image/svg+xml" },
+        { ".png", "image/png" },
+        { ".jpg", "image/jpeg" },
+        { ".jpeg", "image/jpeg" },
+        { ".ico", "image/x-icon" },
+        { ".woff", "font/woff" },
+        { ".woff2", "font/woff2" },
+        { ".txt", "text/plain; charset=utf-8" }
+    };
+
+    public static void StartLoop(HttpListener listener, Control uiControl, string distDir, Action<HttpListenerContext> apiHandler) {
+        string distRoot = Path.GetFullPath(distDir);
+        Task.Run(delegate() {
+            while (listener != null && listener.IsListening) {
+                HttpListenerContext ctx = null;
+                try {
+                    ctx = listener.GetContext();
+                } catch {
+                    break;
+                }
+                HttpListenerContext captured = ctx;
+                Task.Run(delegate() {
+                    try {
+                        string path = captured.Request.Url.AbsolutePath;
+                        if (!path.StartsWith("/api/", StringComparison.OrdinalIgnoreCase)) {
+                            ServeStatic(captured, distDir, distRoot, path);
+                            return;
+                        }
+                        if (uiControl != null && !uiControl.IsDisposed && uiControl.IsHandleCreated) {
+                            uiControl.BeginInvoke(apiHandler, captured);
+                        } else {
+                            captured.Response.StatusCode = 503;
+                            captured.Response.OutputStream.Close();
+                        }
+                    } catch {
+                        try {
+                            captured.Response.StatusCode = 500;
+                            captured.Response.OutputStream.Close();
+                        } catch {}
+                    }
+                });
+            }
+        });
+    }
+
+    private static void ServeStatic(HttpListenerContext ctx, string distDir, string distRoot, string rawPath) {
+        string relPath = rawPath.TrimStart('/').Replace('/', Path.DirectorySeparatorChar);
+        if (string.IsNullOrWhiteSpace(relPath)) relPath = "index.html";
+        string fullPath = Path.GetFullPath(Path.Combine(distDir, relPath));
+        if (!fullPath.StartsWith(distRoot, StringComparison.OrdinalIgnoreCase) || !File.Exists(fullPath)) {
+            fullPath = Path.Combine(distDir, "index.html");
+        }
+        string ext = Path.GetExtension(fullPath);
+        string mime;
+        if (string.IsNullOrEmpty(ext) || !MimeMap.TryGetValue(ext, out mime)) {
+            mime = "application/octet-stream";
+        }
+        byte[] bytes = File.ReadAllBytes(fullPath);
+        ctx.Response.StatusCode = 200;
+        ctx.Response.ContentType = mime;
+        ctx.Response.ContentLength64 = bytes.Length;
+        ctx.Response.OutputStream.Write(bytes, 0, bytes.Length);
+        ctx.Response.OutputStream.Close();
+    }
+}
+"@
+    }
+}
+
 function Get-AppWindowHandle {
+    if ($null -ne $script:ShellForm -and -not $script:ShellForm.IsDisposed -and $script:ShellForm.IsHandleCreated) {
+        return $script:ShellForm.Handle
+    }
     if ($script:AppHwnd -ne [IntPtr]::Zero -and [ChronometerWin32]::IsWindow($script:AppHwnd)) {
         return $script:AppHwnd
     }
@@ -632,11 +1007,15 @@ function Get-AppWindowHandle {
 
 function Apply-AlwaysOnTop([bool]$enabled) {
     $script:AlwaysOnTop = $enabled
-    $hwnd = Get-AppWindowHandle
-    if ($hwnd -ne [IntPtr]::Zero) {
-        $insertAfter = if ($enabled) { [IntPtr](-1) } else { [IntPtr](-2) }
-        # SWP_NOMOVE (0x0002) | SWP_NOSIZE (0x0001) | SWP_NOACTIVATE (0x0010)
-        [ChronometerWin32]::SetWindowPos($hwnd, $insertAfter, 0, 0, 0, 0, 0x0013) | Out-Null
+    if ($null -ne $script:ShellForm -and -not $script:ShellForm.IsDisposed) {
+        $script:ShellForm.TopMost = $enabled
+        $script:ShellForm.PostWindowState($script:IsMaximized, $script:AlwaysOnTop, $script:CompactMode)
+    } else {
+        $hwnd = Get-AppWindowHandle
+        if ($hwnd -ne [IntPtr]::Zero) {
+            $insertAfter = if ($enabled) { [IntPtr](-1) } else { [IntPtr](-2) }
+            [ChronometerWin32]::SetWindowPos($hwnd, $insertAfter, 0, 0, 0, 0, 0x0013) | Out-Null
+        }
     }
     if ($null -ne $script:TrayPinItem) {
         $script:TrayPinItem.Checked = $enabled
@@ -644,6 +1023,40 @@ function Apply-AlwaysOnTop([bool]$enabled) {
 }
 
 function Apply-CompactWindowMode([bool]$compact) {
+    if ($null -ne $script:ShellForm -and -not $script:ShellForm.IsDisposed) {
+        if ($compact -and -not $script:CompactMode -and -not $script:IsMaximized) {
+            $script:NormalBounds = @{
+                X = $script:ShellForm.Left
+                Y = $script:ShellForm.Top
+                W = [Math]::Max(460, $script:ShellForm.Width)
+                H = [Math]::Max(520, $script:ShellForm.Height)
+            }
+        } elseif (-not $compact -and $script:CompactMode) {
+            $script:CompactBounds = @{
+                X = $script:ShellForm.Left
+                Y = $script:ShellForm.Top
+                W = [Math]::Max(336, $script:ShellForm.Width)
+                H = [Math]::Max(304, $script:ShellForm.Height)
+            }
+        }
+
+        $script:CompactMode = $compact
+        $script:IsMaximized = $false
+        $script:ShellForm.IsCompactMode = $compact
+        $script:ShellForm.IsMaximizedMode = $false
+        $script:ShellForm.Padding = if ($compact) { New-Object System.Windows.Forms.Padding 0 } else { New-Object System.Windows.Forms.Padding 2 }
+
+        $target = if ($compact) {
+            if ($null -ne $script:CompactBounds) { $script:CompactBounds } else { Get-CompactCornerBounds }
+        } else {
+            if ($null -ne $script:NormalBounds) { $script:NormalBounds } else { Get-ProportionalBounds }
+        }
+        $script:ShellForm.Bounds = New-Object System.Drawing.Rectangle ([int]$target.X), ([int]$target.Y), ([int]$target.W), ([int]$target.H)
+        $script:ShellForm.TopMost = $script:AlwaysOnTop
+        $script:ShellForm.PostWindowState($false, $script:AlwaysOnTop, $compact)
+        return
+    }
+
     $hwnd = Get-AppWindowHandle
     $rect = New-Object ChronometerWin32+RECT
     $hasRect = ($hwnd -ne [IntPtr]::Zero) -and ([ChronometerWin32]::GetWindowRect($hwnd, [ref]$rect))
@@ -659,8 +1072,8 @@ function Apply-CompactWindowMode([bool]$compact) {
         $script:CompactBounds = @{
             X = $rect.Left
             Y = $rect.Top
-            W = [Math]::Max(340, $rect.Right - $rect.Left)
-            H = [Math]::Max(230, $rect.Bottom - $rect.Top)
+            W = [Math]::Max(336, $rect.Right - $rect.Left)
+            H = [Math]::Max(304, $rect.Bottom - $rect.Top)
         }
     }
 
@@ -677,16 +1090,52 @@ function Apply-CompactWindowMode([bool]$compact) {
     }
 
     $insertAfter = if ($script:AlwaysOnTop) { [IntPtr](-1) } else { [IntPtr](-2) }
-    # SWP_SHOWWINDOW (0x0040)
     [ChronometerWin32]::SetWindowPos($hwnd, $insertAfter, [int]$target.X, [int]$target.Y, [int]$target.W, [int]$target.H, 0x0040) | Out-Null
 }
 
 function Invoke-WindowAction([string]$action) {
+    if ($null -ne $script:ShellForm -and -not $script:ShellForm.IsDisposed) {
+        if ($action -eq "minimize") {
+            $script:ShellForm.WindowState = [System.Windows.Forms.FormWindowState]::Minimized
+        }
+        elseif ($action -eq "toggle-maximize") {
+            if ($script:CompactMode) {
+                Apply-CompactWindowMode $false
+                return
+            }
+            $wa = [System.Windows.Forms.Screen]::FromControl($script:ShellForm).WorkingArea
+            if (-not $script:IsMaximized) {
+                $script:NormalBounds = @{
+                    X = $script:ShellForm.Left
+                    Y = $script:ShellForm.Top
+                    W = [Math]::Max(460, $script:ShellForm.Width)
+                    H = [Math]::Max(520, $script:ShellForm.Height)
+                }
+                $script:IsMaximized = $true
+                $script:ShellForm.IsMaximizedMode = $true
+                $script:ShellForm.Padding = New-Object System.Windows.Forms.Padding 0
+                $script:ShellForm.Bounds = $wa
+            } else {
+                $script:IsMaximized = $false
+                $script:ShellForm.IsMaximizedMode = $false
+                $script:ShellForm.Padding = New-Object System.Windows.Forms.Padding 2
+                $target = if ($null -ne $script:NormalBounds) { $script:NormalBounds } else { Get-ProportionalBounds }
+                $script:ShellForm.Bounds = New-Object System.Drawing.Rectangle ([int]$target.X), ([int]$target.Y), ([int]$target.W), ([int]$target.H)
+            }
+            $script:ShellForm.PostWindowState($script:IsMaximized, $script:AlwaysOnTop, $script:CompactMode)
+        }
+        elseif ($action -eq "close") {
+            $script:ShouldExit = $true
+            $script:HiddenToTray = $false
+            $script:ShellForm.Close()
+        }
+        return
+    }
+
     $hwnd = Get-AppWindowHandle
     if ($hwnd -eq [IntPtr]::Zero) { return }
 
     if ($action -eq "minimize") {
-        # SW_MINIMIZE = 6
         [ChronometerWin32]::ShowWindow($hwnd, 6) | Out-Null
     }
     elseif ($action -eq "toggle-maximize") {
@@ -725,10 +1174,19 @@ function Invoke-WindowAction([string]$action) {
 }
 
 function Hide-ToTray {
+    if ($null -ne $script:ShellForm -and -not $script:ShellForm.IsDisposed) {
+        $script:HiddenToTray = $true
+        $script:ShellForm.Hide()
+        if ($null -ne $script:NotifyIcon) {
+            try {
+                $script:NotifyIcon.ShowBalloonTip(1800, "Хронометр", "Програму згорнуто в трей. Натисніть на іконку, щоб розгорнути.", [System.Windows.Forms.ToolTipIcon]::Info)
+            } catch {}
+        }
+        return
+    }
     $hwnd = Get-AppWindowHandle
     if ($hwnd -ne [IntPtr]::Zero) {
         $script:HiddenToTray = $true
-        # SW_HIDE = 0
         [ChronometerWin32]::ShowWindow($hwnd, 0) | Out-Null
         if ($null -ne $script:NotifyIcon) {
             try {
@@ -739,10 +1197,18 @@ function Hide-ToTray {
 }
 
 function Restore-FromTray {
-    $hwnd = Get-AppWindowHandle
     $script:HiddenToTray = $false
+    if ($null -ne $script:ShellForm -and -not $script:ShellForm.IsDisposed) {
+        $script:ShellForm.Show()
+        if ($script:ShellForm.WindowState -eq [System.Windows.Forms.FormWindowState]::Minimized) {
+            $script:ShellForm.WindowState = [System.Windows.Forms.FormWindowState]::Normal
+        }
+        $script:ShellForm.Activate()
+        $script:ShellForm.TopMost = $script:AlwaysOnTop
+        return
+    }
+    $hwnd = Get-AppWindowHandle
     if ($hwnd -ne [IntPtr]::Zero) {
-        # SW_RESTORE = 9
         [ChronometerWin32]::ShowWindow($hwnd, 9) | Out-Null
         [ChronometerWin32]::MakeBorderless($hwnd)
         [ChronometerWin32]::SetForegroundWindow($hwnd) | Out-Null
@@ -834,7 +1300,12 @@ $listener.Prefixes.Add($BaseUrl)
 try {
     $listener.Start()
 } catch {
-    Open-AppWindow | Out-Null
+    try {
+        $showBody = '{"action":"show"}'
+        Invoke-RestMethod -Uri ($BaseUrl + "api/windows/tray") -Method Post -ContentType "application/json" -Body $showBody | Out-Null
+    } catch {
+        Open-AppWindow | Out-Null
+    }
     exit 0
 }
 
@@ -863,9 +1334,204 @@ function Send-JsonResponse($response, [int]$statusCode, $data) {
     $response.OutputStream.Write($bytes, 0, $bytes.Length)
 }
 
+function Handle-HttpContext($context) {
+    $request = $context.Request
+    $response = $context.Response
+    $rawPath = $request.Url.AbsolutePath
+
+    try {
+        if ($rawPath -eq "/api/windows/status" -and $request.HttpMethod -eq "GET") {
+            $cfg = Get-UpdateConfig
+            Send-JsonResponse $response 200 @{
+                isWindowsHost = $true
+                autostart     = (Get-AutostartEnabled)
+                alwaysOnTop   = $script:AlwaysOnTop
+                compactMode   = $script:CompactMode
+                isMaximized   = $script:IsMaximized
+                hiddenToTray  = $script:HiddenToTray
+                repo          = $cfg.repo
+                branch        = $cfg.branch
+                autoUpdate    = $cfg.autoUpdate
+                installedSha  = $cfg.installedSha
+                appVersion    = $cfg.appVersion
+            }
+        }
+        elseif ($rawPath -eq "/api/windows/always-on-top" -and $request.HttpMethod -eq "POST") {
+            $reader = New-Object System.IO.StreamReader($request.InputStream, $request.ContentEncoding)
+            $body = $reader.ReadToEnd()
+            $reader.Close()
+            $payload = $body | ConvertFrom-Json
+            Apply-AlwaysOnTop ([bool]$payload.enabled)
+            Send-JsonResponse $response 200 @{
+                isWindowsHost = $true
+                alwaysOnTop   = $script:AlwaysOnTop
+            }
+        }
+        elseif ($rawPath -eq "/api/windows/window-mode" -and $request.HttpMethod -eq "POST") {
+            $reader = New-Object System.IO.StreamReader($request.InputStream, $request.ContentEncoding)
+            $body = $reader.ReadToEnd()
+            $reader.Close()
+            $payload = $body | ConvertFrom-Json
+            Apply-CompactWindowMode ([bool]$payload.compact)
+            Send-JsonResponse $response 200 @{
+                isWindowsHost = $true
+                compactMode   = $script:CompactMode
+                isMaximized   = $script:IsMaximized
+            }
+        }
+        elseif ($rawPath -eq "/api/windows/window-action" -and $request.HttpMethod -eq "POST") {
+            $reader = New-Object System.IO.StreamReader($request.InputStream, $request.ContentEncoding)
+            $body = $reader.ReadToEnd()
+            $reader.Close()
+            $payload = $body | ConvertFrom-Json
+            Invoke-WindowAction ([string]$payload.action)
+            Send-JsonResponse $response 200 @{
+                isWindowsHost = $true
+                isMaximized   = $script:IsMaximized
+            }
+        }
+        elseif ($rawPath -eq "/api/windows/drag-begin" -and $request.HttpMethod -eq "POST") {
+            if ($null -ne $script:ShellForm -and -not $script:ShellForm.IsDisposed) {
+                $script:ShellForm.BeginNativeDrag()
+            } else {
+                $hwnd = Get-AppWindowHandle
+                if ($hwnd -ne [IntPtr]::Zero -and -not $script:IsMaximized) {
+                    [ChronometerWin32]::TrackDrag($hwnd)
+                    $rect = New-Object ChronometerWin32+RECT
+                    if ([ChronometerWin32]::GetWindowRect($hwnd, [ref]$rect)) {
+                        if ($script:CompactMode) {
+                            $script:CompactBounds = @{
+                                X = $rect.Left
+                                Y = $rect.Top
+                                W = [Math]::Max(336, $rect.Right - $rect.Left)
+                                H = [Math]::Max(304, $rect.Bottom - $rect.Top)
+                            }
+                        } else {
+                            $script:NormalBounds = @{
+                                X = $rect.Left
+                                Y = $rect.Top
+                                W = [Math]::Max(460, $rect.Right - $rect.Left)
+                                H = [Math]::Max(520, $rect.Bottom - $rect.Top)
+                            }
+                        }
+                    }
+                }
+            }
+            Send-JsonResponse $response 200 @{ ok = $true }
+        }
+        elseif ($rawPath -eq "/api/windows/tray" -and $request.HttpMethod -eq "POST") {
+            $reader = New-Object System.IO.StreamReader($request.InputStream, $request.ContentEncoding)
+            $body = $reader.ReadToEnd()
+            $reader.Close()
+            $payload = $body | ConvertFrom-Json
+            $action = [string]$payload.action
+            if ($action -eq "show") {
+                Restore-FromTray
+            } else {
+                Hide-ToTray
+            }
+            Send-JsonResponse $response 200 @{
+                isWindowsHost = $true
+                hiddenToTray  = $script:HiddenToTray
+            }
+        }
+        elseif ($rawPath -eq "/api/windows/autostart" -and $request.HttpMethod -eq "POST") {
+            $reader = New-Object System.IO.StreamReader($request.InputStream, $request.ContentEncoding)
+            $body = $reader.ReadToEnd()
+            $reader.Close()
+            $payload = $body | ConvertFrom-Json
+            Set-AutostartEnabled ([bool]$payload.enabled)
+            Send-JsonResponse $response 200 @{
+                isWindowsHost = $true
+                autostart     = (Get-AutostartEnabled)
+            }
+        }
+        elseif ($rawPath -eq "/api/windows/update-config" -and $request.HttpMethod -eq "POST") {
+            $reader = New-Object System.IO.StreamReader($request.InputStream, $request.ContentEncoding)
+            $body = $reader.ReadToEnd()
+            $reader.Close()
+            $payload = $body | ConvertFrom-Json
+            $cfg = Get-UpdateConfig
+            $cfg.repo = 'ArtemLeonidovich/Alarm-watch-UKR'
+            if ($null -ne $payload.branch -and -not [string]::IsNullOrWhiteSpace($payload.branch)) { $cfg.branch = [string]$payload.branch }
+            if ($null -ne $payload.autoUpdate) { $cfg.autoUpdate = [bool]$payload.autoUpdate }
+            if ($null -ne $payload.installedSha -and -not [string]::IsNullOrWhiteSpace($payload.installedSha) -and [string]::IsNullOrWhiteSpace($cfg.installedSha)) {
+                $cfg.installedSha = [string]$payload.installedSha
+            }
+            Save-UpdateConfig $cfg
+            Send-JsonResponse $response 200 $cfg
+        }
+        elseif ($rawPath -eq "/api/update/check" -and $request.HttpMethod -eq "GET") {
+            $cfg = Get-UpdateConfig
+            $qRepo = $request.QueryString["repo"]
+            $qBranch = $request.QueryString["branch"]
+            $targetRepo = if ([string]::IsNullOrWhiteSpace($qRepo)) { $cfg.repo } else { $qRepo }
+            $targetBranch = if ([string]::IsNullOrWhiteSpace($qBranch)) { $cfg.branch } else { $qBranch }
+            if ([string]::IsNullOrWhiteSpace($targetRepo)) {
+                Send-JsonResponse $response 400 @{ error = "Репозиторій GitHub не вказано." }
+            } else {
+                try {
+                    $info = Invoke-GitHubCheck $targetRepo $targetBranch
+                    Send-JsonResponse $response 200 $info
+                } catch {
+                    $detail = $_.Exception.Message
+                    Send-JsonResponse $response 502 @{ error = "Не вдалося перевірити репозиторій на GitHub: $detail" }
+                }
+            }
+        }
+        elseif ($rawPath -eq "/api/windows/update" -and $request.HttpMethod -eq "POST") {
+            $reader = New-Object System.IO.StreamReader($request.InputStream, $request.ContentEncoding)
+            $body = $reader.ReadToEnd()
+            $reader.Close()
+            $payload = if ([string]::IsNullOrWhiteSpace($body)) { @{} } else { $body | ConvertFrom-Json }
+            $cfg = Get-UpdateConfig
+            $targetRepo = if ($null -ne $payload.repo -and -not [string]::IsNullOrWhiteSpace($payload.repo)) { [string]$payload.repo } else { $cfg.repo }
+            $targetBranch = if ($null -ne $payload.branch -and -not [string]::IsNullOrWhiteSpace($payload.branch)) { [string]$payload.branch } else { $cfg.branch }
+            if ([string]::IsNullOrWhiteSpace($targetRepo)) {
+                Send-JsonResponse $response 400 @{ updated = $false; error = "Репозиторій GitHub не вказано." }
+            } else {
+                try {
+                    $result = Apply-GitHubUpdate $targetRepo $targetBranch
+                    $code = if ($result.updated) { 200 } else { 422 }
+                    Send-JsonResponse $response $code $result
+                } catch {
+                    $detail = $_.Exception.Message
+                    Send-JsonResponse $response 502 @{ updated = $false; error = "Помилка завантаження оновлення з GitHub: $detail" }
+                }
+            }
+        }
+        else {
+            $relPath = $rawPath.TrimStart('/') -replace '/', '\\'
+            if ([string]::IsNullOrWhiteSpace($relPath)) {
+                $relPath = "index.html"
+            }
+            $fullPath = [System.IO.Path]::GetFullPath((Join-Path $DistDir $relPath))
+            $distRoot = [System.IO.Path]::GetFullPath($DistDir)
+            if (-not $fullPath.StartsWith($distRoot, [System.StringComparison]::OrdinalIgnoreCase) -or -not (Test-Path $fullPath -PathType Leaf)) {
+                $fullPath = Join-Path $DistDir "index.html"
+            }
+            $ext = [System.IO.Path]::GetExtension($fullPath).ToLowerInvariant()
+            $contentType = $mimeTypes[$ext]
+            if ([string]::IsNullOrWhiteSpace($contentType)) {
+                $contentType = "application/octet-stream"
+            }
+            $bytes = [System.IO.File]::ReadAllBytes($fullPath)
+            $response.StatusCode = 200
+            $response.ContentType = $contentType
+            $response.ContentLength64 = $bytes.Length
+            $response.OutputStream.Write($bytes, 0, $bytes.Length)
+        }
+    } catch {
+        $response.StatusCode = 500
+    } finally {
+        $response.OutputStream.Close()
+    }
+}
+
 [System.Windows.Forms.Application]::EnableVisualStyles()
+$appIcon = New-ChronometerTrayIcon
 $script:NotifyIcon = New-Object System.Windows.Forms.NotifyIcon
-$script:NotifyIcon.Icon = New-ChronometerTrayIcon
+$script:NotifyIcon.Icon = $appIcon
 $script:NotifyIcon.Text = "Хронометр"
 $script:NotifyIcon.Visible = $true
 
@@ -879,9 +1545,13 @@ $script:TrayPinItem.Add_Click({ Apply-AlwaysOnTop (-not $script:AlwaysOnTop) })
 $trayExitItem = New-Object System.Windows.Forms.ToolStripMenuItem "Вийти"
 $trayExitItem.Add_Click({
     $script:ShouldExit = $true
-    $hwnd = Get-AppWindowHandle
-    if ($hwnd -ne [IntPtr]::Zero -and $null -ne $script:browserProc -and -not $script:browserProc.HasExited) {
-        try { $script:browserProc.CloseMainWindow() | Out-Null } catch {}
+    if ($null -ne $script:ShellForm -and -not $script:ShellForm.IsDisposed) {
+        $script:ShellForm.Close()
+    } else {
+        $hwnd = Get-AppWindowHandle
+        if ($hwnd -ne [IntPtr]::Zero -and $null -ne $script:browserProc -and -not $script:browserProc.HasExited) {
+            try { $script:browserProc.CloseMainWindow() | Out-Null } catch {}
+        }
     }
 })
 
@@ -898,237 +1568,98 @@ $script:NotifyIcon.Add_MouseClick({
     }
 })
 
-$script:browserProc = Open-AppWindow
-$asyncResult = $listener.BeginGetContext($null, $null)
-$lastHeartbeat = [DateTime]::UtcNow
-$windowAligned = $false
-$recheckFrameAt = $null
+$webViewReady = $false
+try {
+    Initialize-WebViewHostType
+    $webViewReady = $true
+} catch {
+    $webViewReady = $false
+}
 
 try {
-    while ($listener.IsListening -and -not $script:ShouldExit) {
-        [System.Windows.Forms.Application]::DoEvents()
-
-        if (-not $windowAligned) {
-            $hwnd = Get-AppWindowHandle
-            if ($hwnd -ne [IntPtr]::Zero -and [ChronometerWin32]::IsWindowVisible($hwnd)) {
-                [ChronometerWin32]::MakeBorderless($hwnd)
-                $bounds = Get-ProportionalBounds
-                [ChronometerWin32]::SetWindowPos($hwnd, [IntPtr](-2), [int]$bounds.X, [int]$bounds.Y, [int]$bounds.W, [int]$bounds.H, 0x0040) | Out-Null
-                $windowAligned = $true
-                $recheckFrameAt = ([DateTime]::UtcNow).AddMilliseconds(500)
-            }
-        } elseif ($null -ne $recheckFrameAt -and [DateTime]::UtcNow -ge $recheckFrameAt) {
-            $hwnd = Get-AppWindowHandle
-            if ($hwnd -ne [IntPtr]::Zero) {
-                [ChronometerWin32]::MakeBorderless($hwnd)
-            }
-            $recheckFrameAt = $null
+    if ($webViewReady) {
+        $profileDir = Join-Path $env:LocalAppData "ChronometerSteam\\WebView2"
+        if (-not (Test-Path $profileDir)) {
+            New-Item -ItemType Directory -Path $profileDir -Force | Out-Null
         }
 
-        if ($asyncResult.AsyncWaitHandle.WaitOne(60)) {
-            $context = $null
-            try {
-                $context = $listener.EndGetContext($asyncResult)
-            } catch {
-                break
-            }
-            $asyncResult = $listener.BeginGetContext($null, $null)
+        $bounds = Get-ProportionalBounds
+        $script:ShellForm = New-Object ChronometerShellForm($BaseUrl, $profileDir)
+        $script:ShellForm.Icon = $appIcon
+        $script:ShellForm.Bounds = New-Object System.Drawing.Rectangle ([int]$bounds.X), ([int]$bounds.Y), ([int]$bounds.W), ([int]$bounds.H)
 
-            $request = $context.Request
-            $response = $context.Response
-            $rawPath = $request.Url.AbsolutePath
-            $lastHeartbeat = [DateTime]::UtcNow
-
-            try {
-                if ($rawPath -eq "/api/windows/status" -and $request.HttpMethod -eq "GET") {
-                    $cfg = Get-UpdateConfig
-                    Send-JsonResponse $response 200 @{
-                        isWindowsHost = $true
-                        autostart     = (Get-AutostartEnabled)
-                        alwaysOnTop   = $script:AlwaysOnTop
-                        compactMode   = $script:CompactMode
-                        isMaximized   = $script:IsMaximized
-                        hiddenToTray  = $script:HiddenToTray
-                        repo          = $cfg.repo
-                        branch        = $cfg.branch
-                        autoUpdate    = $cfg.autoUpdate
-                        installedSha  = $cfg.installedSha
-                        appVersion    = $cfg.appVersion
-                    }
-                }
-                elseif ($rawPath -eq "/api/windows/always-on-top" -and $request.HttpMethod -eq "POST") {
-                    $reader = New-Object System.IO.StreamReader($request.InputStream, $request.ContentEncoding)
-                    $body = $reader.ReadToEnd()
-                    $reader.Close()
-                    $payload = $body | ConvertFrom-Json
-                    Apply-AlwaysOnTop ([bool]$payload.enabled)
-                    Send-JsonResponse $response 200 @{
-                        isWindowsHost = $true
-                        alwaysOnTop   = $script:AlwaysOnTop
-                    }
-                }
-                elseif ($rawPath -eq "/api/windows/window-mode" -and $request.HttpMethod -eq "POST") {
-                    $reader = New-Object System.IO.StreamReader($request.InputStream, $request.ContentEncoding)
-                    $body = $reader.ReadToEnd()
-                    $reader.Close()
-                    $payload = $body | ConvertFrom-Json
-                    Apply-CompactWindowMode ([bool]$payload.compact)
-                    Send-JsonResponse $response 200 @{
-                        isWindowsHost = $true
-                        compactMode   = $script:CompactMode
-                        isMaximized   = $script:IsMaximized
-                    }
-                }
-                elseif ($rawPath -eq "/api/windows/window-action" -and $request.HttpMethod -eq "POST") {
-                    $reader = New-Object System.IO.StreamReader($request.InputStream, $request.ContentEncoding)
-                    $body = $reader.ReadToEnd()
-                    $reader.Close()
-                    $payload = $body | ConvertFrom-Json
-                    Invoke-WindowAction ([string]$payload.action)
-                    Send-JsonResponse $response 200 @{
-                        isWindowsHost = $true
-                        isMaximized   = $script:IsMaximized
-                    }
-                }
-                elseif ($rawPath -eq "/api/windows/drag-begin" -and $request.HttpMethod -eq "POST") {
-                    $hwnd = Get-AppWindowHandle
-                    if ($hwnd -ne [IntPtr]::Zero -and -not $script:IsMaximized) {
-                        [ChronometerWin32]::TrackDrag($hwnd)
-                        $rect = New-Object ChronometerWin32+RECT
-                        if ([ChronometerWin32]::GetWindowRect($hwnd, [ref]$rect)) {
-                            if ($script:CompactMode) {
-                                $script:CompactBounds = @{
-                                    X = $rect.Left
-                                    Y = $rect.Top
-                                    W = [Math]::Max(336, $rect.Right - $rect.Left)
-                                    H = [Math]::Max(304, $rect.Bottom - $rect.Top)
-                                }
-                            } else {
-                                $script:NormalBounds = @{
-                                    X = $rect.Left
-                                    Y = $rect.Top
-                                    W = [Math]::Max(460, $rect.Right - $rect.Left)
-                                    H = [Math]::Max(520, $rect.Bottom - $rect.Top)
-                                }
-                            }
-                        }
-                    }
-                    Send-JsonResponse $response 200 @{ ok = $true }
-                }
-                elseif ($rawPath -eq "/api/windows/tray" -and $request.HttpMethod -eq "POST") {
-                    $reader = New-Object System.IO.StreamReader($request.InputStream, $request.ContentEncoding)
-                    $body = $reader.ReadToEnd()
-                    $reader.Close()
-                    $payload = $body | ConvertFrom-Json
-                    $action = [string]$payload.action
-                    if ($action -eq "show") {
-                        Restore-FromTray
-                    } else {
-                        Hide-ToTray
-                    }
-                    Send-JsonResponse $response 200 @{
-                        isWindowsHost = $true
-                        hiddenToTray  = $script:HiddenToTray
-                    }
-                }
-                elseif ($rawPath -eq "/api/windows/autostart" -and $request.HttpMethod -eq "POST") {
-                    $reader = New-Object System.IO.StreamReader($request.InputStream, $request.ContentEncoding)
-                    $body = $reader.ReadToEnd()
-                    $reader.Close()
-                    $payload = $body | ConvertFrom-Json
-                    Set-AutostartEnabled ([bool]$payload.enabled)
-                    Send-JsonResponse $response 200 @{
-                        isWindowsHost = $true
-                        autostart     = (Get-AutostartEnabled)
-                    }
-                }
-                elseif ($rawPath -eq "/api/windows/update-config" -and $request.HttpMethod -eq "POST") {
-                    $reader = New-Object System.IO.StreamReader($request.InputStream, $request.ContentEncoding)
-                    $body = $reader.ReadToEnd()
-                    $reader.Close()
-                    $payload = $body | ConvertFrom-Json
-                    $cfg = Get-UpdateConfig
-                    $cfg.repo = 'ArtemLeonidovich/Alarm-watch-UKR'
-                    if ($null -ne $payload.branch -and -not [string]::IsNullOrWhiteSpace($payload.branch)) { $cfg.branch = [string]$payload.branch }
-                    if ($null -ne $payload.autoUpdate) { $cfg.autoUpdate = [bool]$payload.autoUpdate }
-                    if ($null -ne $payload.installedSha -and -not [string]::IsNullOrWhiteSpace($payload.installedSha) -and [string]::IsNullOrWhiteSpace($cfg.installedSha)) {
-                        $cfg.installedSha = [string]$payload.installedSha
-                    }
-                    Save-UpdateConfig $cfg
-                    Send-JsonResponse $response 200 $cfg
-                }
-                elseif ($rawPath -eq "/api/update/check" -and $request.HttpMethod -eq "GET") {
-                    $cfg = Get-UpdateConfig
-                    $qRepo = $request.QueryString["repo"]
-                    $qBranch = $request.QueryString["branch"]
-                    $targetRepo = if ([string]::IsNullOrWhiteSpace($qRepo)) { $cfg.repo } else { $qRepo }
-                    $targetBranch = if ([string]::IsNullOrWhiteSpace($qBranch)) { $cfg.branch } else { $qBranch }
-                    if ([string]::IsNullOrWhiteSpace($targetRepo)) {
-                        Send-JsonResponse $response 400 @{ error = "Репозиторій GitHub не вказано." }
-                    } else {
-                        try {
-                            $info = Invoke-GitHubCheck $targetRepo $targetBranch
-                            Send-JsonResponse $response 200 $info
-                        } catch {
-                            $detail = $_.Exception.Message
-                            Send-JsonResponse $response 502 @{ error = "Не вдалося перевірити репозиторій на GitHub: $detail" }
-                        }
-                    }
-                }
-                elseif ($rawPath -eq "/api/windows/update" -and $request.HttpMethod -eq "POST") {
-                    $reader = New-Object System.IO.StreamReader($request.InputStream, $request.ContentEncoding)
-                    $body = $reader.ReadToEnd()
-                    $reader.Close()
-                    $payload = if ([string]::IsNullOrWhiteSpace($body)) { @{} } else { $body | ConvertFrom-Json }
-                    $cfg = Get-UpdateConfig
-                    $targetRepo = if ($null -ne $payload.repo -and -not [string]::IsNullOrWhiteSpace($payload.repo)) { [string]$payload.repo } else { $cfg.repo }
-                    $targetBranch = if ($null -ne $payload.branch -and -not [string]::IsNullOrWhiteSpace($payload.branch)) { [string]$payload.branch } else { $cfg.branch }
-                    if ([string]::IsNullOrWhiteSpace($targetRepo)) {
-                        Send-JsonResponse $response 400 @{ updated = $false; error = "Репозиторій GitHub не вказано." }
-                    } else {
-                        try {
-                            $result = Apply-GitHubUpdate $targetRepo $targetBranch
-                            $code = if ($result.updated) { 200 } else { 422 }
-                            Send-JsonResponse $response $code $result
-                        } catch {
-                            $detail = $_.Exception.Message
-                            Send-JsonResponse $response 502 @{ updated = $false; error = "Помилка завантаження оновлення з GitHub: $detail" }
-                        }
-                    }
-                }
-                else {
-                    $relPath = $rawPath.TrimStart('/') -replace '/', '\\'
-                    if ([string]::IsNullOrWhiteSpace($relPath)) {
-                        $relPath = "index.html"
-                    }
-                    $fullPath = [System.IO.Path]::GetFullPath((Join-Path $DistDir $relPath))
-                    $distRoot = [System.IO.Path]::GetFullPath($DistDir)
-                    if (-not $fullPath.StartsWith($distRoot, [System.StringComparison]::OrdinalIgnoreCase) -or -not (Test-Path $fullPath -PathType Leaf)) {
-                        $fullPath = Join-Path $DistDir "index.html"
-                    }
-                    $ext = [System.IO.Path]::GetExtension($fullPath).ToLowerInvariant()
-                    $contentType = $mimeTypes[$ext]
-                    if ([string]::IsNullOrWhiteSpace($contentType)) {
-                        $contentType = "application/octet-stream"
-                    }
-                    $bytes = [System.IO.File]::ReadAllBytes($fullPath)
-                    $response.StatusCode = 200
-                    $response.ContentType = $contentType
-                    $response.ContentLength64 = $bytes.Length
-                    $response.OutputStream.Write($bytes, 0, $bytes.Length)
-                }
-            } catch {
-                $response.StatusCode = 500
-            } finally {
-                $response.OutputStream.Close()
-            }
+        $script:ShellForm.OnCaptionDoubleClick = [System.Action]{
+            Invoke-WindowAction "toggle-maximize"
         }
 
-        if (-not $script:HiddenToTray) {
-            $hasLiveWindow = ($script:AppHwnd -ne [IntPtr]::Zero) -and ([ChronometerWin32]::IsWindow($script:AppHwnd))
-            if (-not $hasLiveWindow -and $null -ne $script:browserProc -and $script:browserProc.HasExited) {
-                if (([DateTime]::UtcNow - $lastHeartbeat).TotalSeconds -gt 3) {
+        $script:ShellForm.OnWebViewFailed = [System.Action[string]]{
+            param($errMsg)
+            $script:UseFallbackEdge = $true
+            $script:ShellForm.Close()
+        }
+
+        $apiDelegate = [System.Action[System.Net.HttpListenerContext]]{
+            param($ctx)
+            Handle-HttpContext $ctx
+        }
+
+        $script:HttpLoopStarted = $false
+        $script:ShellForm.Add_Shown({
+            if (-not $script:HttpLoopStarted) {
+                $script:HttpLoopStarted = $true
+                [ChronometerHttpBridge]::StartLoop($listener, $script:ShellForm, $DistDir, $apiDelegate)
+            }
+        })
+
+        [System.Windows.Forms.Application]::Run($script:ShellForm)
+    }
+
+    if (-not $webViewReady -or $script:UseFallbackEdge) {
+        $script:ShellForm = $null
+        $script:browserProc = Open-AppWindow
+        $asyncResult = $listener.BeginGetContext($null, $null)
+        $lastHeartbeat = [DateTime]::UtcNow
+        $windowAligned = $false
+        $recheckFrameAt = $null
+
+        while ($listener.IsListening -and -not $script:ShouldExit) {
+            [System.Windows.Forms.Application]::DoEvents()
+
+            if (-not $windowAligned) {
+                $hwnd = Get-AppWindowHandle
+                if ($hwnd -ne [IntPtr]::Zero -and [ChronometerWin32]::IsWindowVisible($hwnd)) {
+                    [ChronometerWin32]::MakeBorderless($hwnd)
+                    $bounds = Get-ProportionalBounds
+                    [ChronometerWin32]::SetWindowPos($hwnd, [IntPtr](-2), [int]$bounds.X, [int]$bounds.Y, [int]$bounds.W, [int]$bounds.H, 0x0040) | Out-Null
+                    $windowAligned = $true
+                    $recheckFrameAt = ([DateTime]::UtcNow).AddMilliseconds(500)
+                }
+            } elseif ($null -ne $recheckFrameAt -and [DateTime]::UtcNow -ge $recheckFrameAt) {
+                $hwnd = Get-AppWindowHandle
+                if ($hwnd -ne [IntPtr]::Zero) {
+                    [ChronometerWin32]::MakeBorderless($hwnd)
+                }
+                $recheckFrameAt = $null
+            }
+
+            if ($asyncResult.AsyncWaitHandle.WaitOne(60)) {
+                $context = $null
+                try {
+                    $context = $listener.EndGetContext($asyncResult)
+                } catch {
                     break
+                }
+                $asyncResult = $listener.BeginGetContext($null, $null)
+                $lastHeartbeat = [DateTime]::UtcNow
+                Handle-HttpContext $context
+            }
+
+            if (-not $script:HiddenToTray) {
+                $hasLiveWindow = ($script:AppHwnd -ne [IntPtr]::Zero) -and ([ChronometerWin32]::IsWindow($script:AppHwnd))
+                if (-not $hasLiveWindow -and $null -ne $script:browserProc -and $script:browserProc.HasExited) {
+                    if (([DateTime]::UtcNow - $lastHeartbeat).TotalSeconds -gt 3) {
+                        break
+                    }
                 }
             }
         }
@@ -1153,7 +1684,7 @@ export function buildReadmeUa(): string {
 ЯК ЗАПУСТИТИ:
 1. Розпакуйте цей ZIP-архів у будь-яку зручну папку (наприклад, на Робочий стіл або флешку).
 2. Двічі натисніть файл Chronometer.exe.
-3. Програма відкриється в окремому вікні без інсталяції та інтернету.
+3. Програма відкриється у чистому безрамковому вікні (без системної оболонки браузера) без інсталяції.
 
 АВТОЗАПУСК ІЗ WINDOWS:
 - Перемикач «Автоматичний запуск із Windows» доступний безпосередньо всередині інтерфейсу програми.

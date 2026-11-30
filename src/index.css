@@ -67,3 +67,12 @@ input[type="number"] {
 ::-webkit-scrollbar-thumb:hover {
   background: #3d6c8d;
 }
+
+/* Frameless desktop window drag regions (WebView2 IsNonClientRegionSupportEnabled) */
+.app-drag-region {
+  -webkit-app-region: drag;
+}
+.app-no-drag {
+  -webkit-app-region: no-drag;
+}
+

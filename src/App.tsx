@@ -1594,8 +1594,64 @@ export default function App() {
     }
   }, [isWindowsHost]);
 
+  useEffect(() => {
+    if (!isWindowsHost) return;
+    const webview = (
+      window as Window & {
+        chrome?: {
+          webview?: {
+            addEventListener?: (
+              type: string,
+              listener: (ev: { data?: unknown }) => void
+            ) => void;
+            removeEventListener?: (
+              type: string,
+              listener: (ev: { data?: unknown }) => void
+            ) => void;
+          };
+        };
+      }
+    ).chrome?.webview;
+    if (!webview?.addEventListener) return;
+
+    const handleHostMessage = (ev: { data?: unknown }) => {
+      const payload = ev?.data as
+        | {
+            type?: string;
+            isMaximized?: boolean;
+            alwaysOnTop?: boolean;
+            compactMode?: boolean;
+          }
+        | undefined;
+      if (!payload || payload.type !== 'window-state') return;
+      if (typeof payload.isMaximized === 'boolean') {
+        setIsWindowMaximized(payload.isMaximized);
+      }
+      if (typeof payload.alwaysOnTop === 'boolean') {
+        setIsAlwaysOnTop(payload.alwaysOnTop);
+      }
+      if (typeof payload.compactMode === 'boolean') {
+        setIsCompactMode(payload.compactMode);
+      }
+    };
+
+    webview.addEventListener('message', handleHostMessage);
+    return () => {
+      webview.removeEventListener?.('message', handleHostMessage);
+    };
+  }, [isWindowsHost]);
+
   const handleStartWindowDrag = useCallback(() => {
     if (!isWindowsHost) return;
+    const webview = (
+      window as Window & {
+        chrome?: { webview?: { postMessage?: (msg: unknown) => void } };
+      }
+    ).chrome?.webview;
+    if (webview?.postMessage) {
+      webview.postMessage('drag-begin');
+      return;
+    }
     void fetch('/api/windows/drag-begin', { method: 'POST' }).catch(() => {
       // Ignore
     });
@@ -1850,7 +1906,7 @@ export default function App() {
         }}
         style={{ backgroundColor: 'rgba(23, 26, 33, var(--steam-panel-alpha))' }}
         className={`backdrop-blur-md border-b border-[#2a3f5a]/70 sticky top-0 z-40 select-none ${
-          isWindowsHost ? 'cursor-grab active:cursor-grabbing' : ''
+          isWindowsHost ? 'app-drag-region cursor-grab active:cursor-grabbing' : ''
         }`}
       >
         <div
@@ -1866,7 +1922,9 @@ export default function App() {
               setIsSettingsMenuOpen(false);
               window.scrollTo({ top: 0, behavior: 'smooth' });
             }}
-            className="flex items-center gap-2.5 font-display text-lg font-bold tracking-wide text-[#f3f4f6] hover:text-white whitespace-nowrap shrink-0"
+            className={`flex items-center gap-2.5 font-display text-lg font-bold tracking-wide text-[#f3f4f6] hover:text-white whitespace-nowrap shrink-0 ${
+              isWindowsHost ? 'app-no-drag' : ''
+            }`}
           >
             <svg
               viewBox="0 0 28 28"
@@ -1882,7 +1940,11 @@ export default function App() {
           </a>
 
           {/* Zone 2: Sound + Pin + Compact + Tray + Settings Icon */}
-          <div className="flex items-center gap-2 shrink-0">
+          <div
+            className={`flex items-center gap-2 shrink-0 ${
+              isWindowsHost ? 'app-no-drag' : ''
+            }`}
+          >
             <button
               type="button"
               onClick={() =>
