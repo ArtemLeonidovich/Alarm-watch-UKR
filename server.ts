@@ -38,10 +38,39 @@ function collectFilesRecursively(dirPath: string, baseDir: string): string[] {
   return results;
 }
 
+function getLatestMtimeMs(targetPath: string): number {
+  if (!fs.existsSync(targetPath)) return 0;
+  const stat = fs.statSync(targetPath);
+  if (stat.isFile()) return stat.mtimeMs;
+  if (!stat.isDirectory()) return 0;
+  let maxMtime = stat.mtimeMs;
+  for (const entry of fs.readdirSync(targetPath, { withFileTypes: true })) {
+    if (entry.name === 'node_modules' || entry.name === 'dist' || entry.name === '.git') {
+      continue;
+    }
+    const childMax = getLatestMtimeMs(path.join(targetPath, entry.name));
+    if (childMax > maxMtime) maxMtime = childMax;
+  }
+  return maxMtime;
+}
+
 async function ensureDistBuilt(): Promise<string> {
   const distDir = path.resolve(__dirname, 'dist');
   const distIndex = path.join(distDir, 'index.html');
-  if (!fs.existsSync(distIndex)) {
+  let needsBuild = !fs.existsSync(distIndex);
+  if (!needsBuild) {
+    const distMtime = fs.statSync(distIndex).mtimeMs;
+    const latestSourceMtime = Math.max(
+      getLatestMtimeMs(path.join(__dirname, 'src')),
+      getLatestMtimeMs(path.join(__dirname, 'index.html')),
+      getLatestMtimeMs(path.join(__dirname, 'package.json')),
+      getLatestMtimeMs(path.join(__dirname, 'vite.config.ts'))
+    );
+    if (latestSourceMtime > distMtime) {
+      needsBuild = true;
+    }
+  }
+  if (needsBuild) {
     await viteBuild({
       root: __dirname,
       logLevel: 'silent',

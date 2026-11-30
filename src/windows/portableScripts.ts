@@ -438,6 +438,7 @@ function Apply-GitHubUpdate([string]$RawRepo, [string]$Branch) {
                 New-Item -ItemType Directory -Path $dstWebViewDir -Force | Out-Null
             }
             Copy-Item -Path (Join-Path $repoWebViewDir "*") -Destination $dstWebViewDir -Recurse -Force
+            try { Get-ChildItem -Path $dstWebViewDir -Recurse -File -ErrorAction SilentlyContinue | Unblock-File -ErrorAction SilentlyContinue } catch {}
         }
 
         $cfg = Get-UpdateConfig
@@ -578,6 +579,14 @@ public static class ChronometerWin32 {
 
     [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
     public static extern IntPtr LoadLibrary(string lpFileName);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    public static extern bool DeleteFile(string lpFileName);
+
+    public static void UnblockPath(string path) {
+        if (string.IsNullOrEmpty(path)) return;
+        try { DeleteFile(path + ":Zone.Identifier"); } catch {}
+    }
 
     [DllImport("user32.dll")]
     public static extern bool SetProcessDPIAware();
@@ -722,6 +731,16 @@ function Get-WebViewArchFolder {
     return "win-x86"
 }
 
+function Unblock-DirectoryTree([string]$dirPath) {
+    if ([string]::IsNullOrWhiteSpace($dirPath) -or -not (Test-Path $dirPath)) { return }
+    try {
+        foreach ($f in @(Get-ChildItem -Path $dirPath -Recurse -File -ErrorAction SilentlyContinue)) {
+            [ChronometerWin32]::UnblockPath($f.FullName)
+            try { Unblock-File -Path $f.FullName -ErrorAction SilentlyContinue } catch {}
+        }
+    } catch {}
+}
+
 function Ensure-WebView2Assemblies {
     $archFolder = Get-WebViewArchFolder
     $candidateRoots = @(
@@ -734,6 +753,7 @@ function Ensure-WebView2Assemblies {
         $winFormsDll = Join-Path $root "Microsoft.Web.WebView2.WinForms.dll"
         $loaderDll = Join-Path $root "runtimes\\$archFolder\\native\\WebView2Loader.dll"
         if ((Test-Path $coreDll -PathType Leaf) -and (Test-Path $winFormsDll -PathType Leaf) -and (Test-Path $loaderDll -PathType Leaf)) {
+            Unblock-DirectoryTree $root
             return @{
                 Root        = $root
                 CoreDll     = $coreDll
@@ -771,6 +791,7 @@ function Ensure-WebView2Assemblies {
             }
         }
 
+        Unblock-DirectoryTree $targetRoot
         $coreDll = Join-Path $targetRoot "Microsoft.Web.WebView2.Core.dll"
         $winFormsDll = Join-Path $targetRoot "Microsoft.Web.WebView2.WinForms.dll"
         $loaderDll = Join-Path $targetRoot "runtimes\\$archFolder\\native\\WebView2Loader.dll"
@@ -787,9 +808,51 @@ function Ensure-WebView2Assemblies {
     }
 }
 
+function Ensure-WebView2RuntimeAvailable {
+    try {
+        $ver = [Microsoft.Web.WebView2.Core.CoreWebView2Environment]::GetAvailableBrowserVersionString()
+        if (-not [string]::IsNullOrWhiteSpace($ver)) {
+            return $ver
+        }
+    } catch {}
+
+    # Download & silently install Microsoft's official Evergreen WebView2 Runtime Bootstrapper (per-user without UAC)
+    $setupExe = Join-Path $env:TEMP ("MicrosoftEdgeWebView2Setup-" + [Guid]::NewGuid().ToString("N") + ".exe")
+    try {
+        Download-FileWithWebClient "https://go.microsoft.com/fwlink/p/?LinkId=2124703" $setupExe
+        [ChronometerWin32]::UnblockPath($setupExe)
+        try { Unblock-File -Path $setupExe -ErrorAction SilentlyContinue } catch {}
+        $proc = Start-Process -FilePath $setupExe -ArgumentList @("/silent", "/install") -Wait -PassThru -WindowStyle Hidden
+        $verAfter = [Microsoft.Web.WebView2.Core.CoreWebView2Environment]::GetAvailableBrowserVersionString()
+        if (-not [string]::IsNullOrWhiteSpace($verAfter)) {
+            return $verAfter
+        }
+    } catch {} finally {
+        if (Test-Path $setupExe) { Remove-Item -Path $setupExe -Force -ErrorAction SilentlyContinue }
+    }
+
+    throw "Microsoft Edge WebView2 Runtime не знайдено в системі."
+}
+
 function Initialize-WebViewHostType {
+    [ChronometerWin32]::UnblockPath($ExePath)
+    [ChronometerWin32]::UnblockPath((Join-Path $AppDir "host.ps1"))
     $wv = Ensure-WebView2Assemblies
-    $env:PATH = "$($wv.LoaderDir);$env:PATH"
+    $env:PATH = "$($wv.LoaderDir);$($wv.Root);$env:PATH"
+
+    $rootLoaderCopy = Join-Path $wv.Root "WebView2Loader.dll"
+    if (-not (Test-Path $rootLoaderCopy -PathType Leaf)) {
+        try {
+            Copy-Item -Path $wv.LoaderDll -Destination $rootLoaderCopy -Force
+            [ChronometerWin32]::UnblockPath($rootLoaderCopy)
+        } catch {}
+    }
+
+    $hLoader = [ChronometerWin32]::LoadLibrary($wv.LoaderDll)
+    if ($hLoader -eq [IntPtr]::Zero) {
+        $win32Err = [System.Runtime.InteropServices.Marshal]::GetLastWin32Error()
+        throw "Не вдалося завантажити WebView2Loader.dll ($($wv.LoaderDll)), Win32 код: $win32Err"
+    }
 
     if (-not $script:WvAssemblyResolverRegistered) {
         $script:WvCoreAsm = [System.Reflection.Assembly]::LoadFrom($wv.CoreDll)
@@ -807,13 +870,8 @@ function Initialize-WebViewHostType {
     try {
         [Microsoft.Web.WebView2.Core.CoreWebView2Environment]::SetLoaderDllFolderPath($wv.LoaderDir)
     } catch {}
-    [ChronometerWin32]::LoadLibrary($wv.LoaderDll) | Out-Null
 
-    # Throws WebView2RuntimeNotFoundException if WebView2 Runtime is missing on system
-    $runtimeVersion = [Microsoft.Web.WebView2.Core.CoreWebView2Environment]::GetAvailableBrowserVersionString()
-    if ([string]::IsNullOrWhiteSpace($runtimeVersion)) {
-        throw "WebView2 Runtime not found."
-    }
+    [void](Ensure-WebView2RuntimeAvailable)
 
     if (-not ("ChronometerShellForm" -as [type])) {
         $refAssemblies = @(
@@ -833,7 +891,7 @@ using System.Drawing;
 using System.IO;
 using System.Net;
 using System.Runtime.InteropServices;
-using System.Threading.Tasks;
+using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.WinForms;
@@ -847,6 +905,7 @@ public class ChronometerShellForm : Form {
 
     private string _startUrl;
     private string _userDataFolder;
+    private bool _webViewStarted;
 
     [DllImport("user32.dll")]
     private static extern bool ReleaseCapture();
@@ -862,6 +921,9 @@ public class ChronometerShellForm : Form {
         _userDataFolder = userDataFolder;
 
         this.FormBorderStyle = FormBorderStyle.None;
+        this.ControlBox = false;
+        this.MinimizeBox = false;
+        this.MaximizeBox = false;
         this.StartPosition = FormStartPosition.Manual;
         this.BackColor = Color.FromArgb(255, 42, 63, 90);
         this.Padding = new Padding(1);
@@ -888,59 +950,66 @@ public class ChronometerShellForm : Form {
 
     protected override void OnShown(EventArgs e) {
         base.OnShown(e);
-        InitializeWebViewAsync();
+        if (!_webViewStarted) {
+            _webViewStarted = true;
+            InitializeWebView();
+        }
     }
 
-    private void InitializeWebViewAsync() {
-        TaskScheduler uiScheduler = TaskScheduler.FromCurrentSynchronizationContext();
-        CoreWebView2Environment.CreateAsync(null, _userDataFolder).ContinueWith(delegate(Task<CoreWebView2Environment> envTask) {
-            if (envTask.IsFaulted || envTask.IsCanceled) {
-                if (OnWebViewFailed != null) {
-                    OnWebViewFailed(envTask.Exception != null ? envTask.Exception.ToString() : "WebView2 environment failed");
-                }
-                return;
+    private void InitializeWebView() {
+        try {
+            CoreWebView2CreationProperties props = new CoreWebView2CreationProperties();
+            props.UserDataFolder = _userDataFolder;
+            this.WebView.CreationProperties = props;
+            this.WebView.CoreWebView2InitializationCompleted += OnCoreWebView2InitializationCompleted;
+            this.WebView.Source = new Uri(_startUrl);
+        } catch (Exception ex) {
+            if (OnWebViewFailed != null) {
+                OnWebViewFailed(ex.ToString());
             }
-            this.WebView.EnsureCoreWebView2Async(envTask.Result).ContinueWith(delegate(Task initTask) {
-                if (initTask.IsFaulted || initTask.IsCanceled || this.WebView.CoreWebView2 == null) {
-                    if (OnWebViewFailed != null) {
-                        OnWebViewFailed(initTask.Exception != null ? initTask.Exception.ToString() : "WebView2 initialization failed");
-                    }
-                    return;
+        }
+    }
+
+    private void OnCoreWebView2InitializationCompleted(object sender, CoreWebView2InitializationCompletedEventArgs args) {
+        if (!args.IsSuccess || this.WebView.CoreWebView2 == null) {
+            if (OnWebViewFailed != null) {
+                OnWebViewFailed(args.InitializationException != null ? args.InitializationException.ToString() : "WebView2 initialization failed");
+            }
+            return;
+        }
+
+        try {
+            CoreWebView2Settings settings = this.WebView.CoreWebView2.Settings;
+            try { settings.IsNonClientRegionSupportEnabled = true; } catch {}
+            try { settings.AreDefaultContextMenusEnabled = false; } catch {}
+            try { settings.IsStatusBarEnabled = false; } catch {}
+            try { settings.AreDevToolsEnabled = false; } catch {}
+            try { settings.IsZoomControlEnabled = false; } catch {}
+        } catch {}
+
+        this.WebView.CoreWebView2.PermissionRequested += delegate(object s, CoreWebView2PermissionRequestedEventArgs pArgs) {
+            if (pArgs.PermissionKind == CoreWebView2PermissionKind.Microphone) {
+                pArgs.State = CoreWebView2PermissionState.Allow;
+            }
+        };
+
+        this.WebView.CoreWebView2.NewWindowRequested += delegate(object s, CoreWebView2NewWindowRequestedEventArgs nwArgs) {
+            if (!string.IsNullOrEmpty(nwArgs.Uri)) {
+                try {
+                    Process.Start(new ProcessStartInfo(nwArgs.Uri) { UseShellExecute = true });
+                } catch {}
+                nwArgs.Handled = true;
+            }
+        };
+
+        this.WebView.CoreWebView2.WebMessageReceived += delegate(object s, CoreWebView2WebMessageReceivedEventArgs msgArgs) {
+            try {
+                string msg = msgArgs.TryGetWebMessageAsString();
+                if (msg == "drag-begin" && !this.IsMaximizedMode) {
+                    BeginNativeDrag();
                 }
-                CoreWebView2Settings settings = this.WebView.CoreWebView2.Settings;
-                settings.IsNonClientRegionSupportEnabled = true;
-                settings.AreDefaultContextMenusEnabled = false;
-                settings.IsStatusBarEnabled = false;
-                settings.AreDevToolsEnabled = false;
-                settings.IsZoomControlEnabled = false;
-
-                this.WebView.CoreWebView2.PermissionRequested += delegate(object sender, CoreWebView2PermissionRequestedEventArgs args) {
-                    if (args.PermissionKind == CoreWebView2PermissionKind.Microphone) {
-                        args.State = CoreWebView2PermissionState.Allow;
-                    }
-                };
-
-                this.WebView.CoreWebView2.NewWindowRequested += delegate(object sender, CoreWebView2NewWindowRequestedEventArgs args) {
-                    if (!string.IsNullOrEmpty(args.Uri)) {
-                        try {
-                            Process.Start(new ProcessStartInfo(args.Uri) { UseShellExecute = true });
-                        } catch {}
-                        args.Handled = true;
-                    }
-                };
-
-                this.WebView.CoreWebView2.WebMessageReceived += delegate(object sender, CoreWebView2WebMessageReceivedEventArgs args) {
-                    try {
-                        string msg = args.TryGetWebMessageAsString();
-                        if (msg == "drag-begin" && !this.IsMaximizedMode) {
-                            BeginNativeDrag();
-                        }
-                    } catch {}
-                };
-
-                this.WebView.CoreWebView2.Navigate(_startUrl);
-            }, uiScheduler);
-        }, uiScheduler);
+            } catch {}
+        };
     }
 
     public void BeginNativeDrag() {
@@ -978,7 +1047,7 @@ public class ChronometerShellForm : Form {
 
         if (m.Msg == WM_NCHITTEST && !this.IsMaximizedMode && !this.IsCompactMode) {
             base.WndProc(ref m);
-            if ((int)m.Result == 1) {
+            if (m.Result == (IntPtr)1) {
                 int lp = unchecked((int)m.LParam.ToInt64());
                 short sx = (short)(lp & 0xFFFF);
                 short sy = (short)((lp >> 16) & 0xFFFF);
@@ -1024,7 +1093,7 @@ public static class ChronometerHttpBridge {
 
     public static void StartLoop(HttpListener listener, Control uiControl, string distDir, Action<HttpListenerContext> apiHandler) {
         string distRoot = Path.GetFullPath(distDir);
-        Task.Run(delegate() {
+        Thread acceptThread = new Thread(delegate() {
             while (listener != null && listener.IsListening) {
                 HttpListenerContext ctx = null;
                 try {
@@ -1032,8 +1101,8 @@ public static class ChronometerHttpBridge {
                 } catch {
                     break;
                 }
-                HttpListenerContext captured = ctx;
-                Task.Run(delegate() {
+                ThreadPool.QueueUserWorkItem(delegate(object state) {
+                    HttpListenerContext captured = (HttpListenerContext)state;
                     try {
                         string path = captured.Request.Url.AbsolutePath;
                         if (!path.StartsWith("/api/", StringComparison.OrdinalIgnoreCase)) {
@@ -1052,9 +1121,11 @@ public static class ChronometerHttpBridge {
                             captured.Response.OutputStream.Close();
                         } catch {}
                     }
-                });
+                }, ctx);
             }
         });
+        acceptThread.IsBackground = true;
+        acceptThread.Start();
     }
 
     private static void ServeStatic(HttpListenerContext ctx, string distDir, string distRoot, string rawPath) {
@@ -1400,13 +1471,42 @@ $listener.Prefixes.Add($BaseUrl)
 try {
     $listener.Start()
 } catch {
+    $sameVersionRunning = $false
     try {
-        $showBody = '{"action":"show"}'
-        Invoke-RestMethod -Uri ($BaseUrl + "api/windows/tray") -Method Post -ContentType "application/json" -Body $showBody | Out-Null
-    } catch {
-        Open-AppWindow | Out-Null
+        $existingStatus = Invoke-RestMethod -Uri ($BaseUrl + "api/windows/status") -Method Get -TimeoutSec 2
+        if ($null -ne $existingStatus -and ([string]$existingStatus.appVersion) -eq "${safeAppVersion}") {
+            $sameVersionRunning = $true
+        }
+    } catch {}
+
+    if ($sameVersionRunning) {
+        try {
+            $showBody = '{"action":"show"}'
+            Invoke-RestMethod -Uri ($BaseUrl + "api/windows/tray") -Method Post -ContentType "application/json" -Body $showBody -TimeoutSec 2 | Out-Null
+            exit 0
+        } catch {}
     }
-    exit 0
+
+    # Replace stale/older host.ps1 processes holding port $Port so the updated frameless host takes over cleanly
+    try {
+        $oldHosts = @(Get-WmiObject Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -match 'host\\.ps1' })
+        foreach ($oldProc in $oldHosts) {
+            try { Stop-Process -Id ([int]$oldProc.ProcessId) -Force -ErrorAction SilentlyContinue } catch {}
+        }
+        Start-Sleep -Milliseconds 350
+    } catch {}
+
+    $listener = New-Object System.Net.HttpListener
+    $listener.Prefixes.Add($BaseUrl)
+    try {
+        $listener.Start()
+    } catch {
+        try {
+            $showBody = '{"action":"show"}'
+            Invoke-RestMethod -Uri ($BaseUrl + "api/windows/tray") -Method Post -ContentType "application/json" -Body $showBody -TimeoutSec 2 | Out-Null
+        } catch {}
+        exit 0
+    }
 }
 
 $mimeTypes = @{
@@ -1687,6 +1787,7 @@ $script:NotifyIcon.Add_MouseClick({
 })
 
 $wvErrorLogPath = Join-Path $AppDir "webview2-error.log"
+$wvInitError = ""
 $webViewReady = $false
 try {
     Initialize-WebViewHostType
@@ -1694,11 +1795,16 @@ try {
     if (Test-Path $wvErrorLogPath) { Remove-Item -Path $wvErrorLogPath -Force -ErrorAction SilentlyContinue }
 } catch {
     $webViewReady = $false
-    try { Set-Content -Path $wvErrorLogPath -Value ($_ | Out-String) -Encoding UTF8 } catch {}
+    $wvInitError = ($_ | Out-String)
+    try { Set-Content -Path $wvErrorLogPath -Value $wvInitError -Encoding UTF8 } catch {}
 }
 
 try {
     if ($webViewReady) {
+        if ($null -eq [System.Threading.SynchronizationContext]::Current) {
+            [System.Threading.SynchronizationContext]::SetSynchronizationContext((New-Object System.Windows.Forms.WindowsFormsSynchronizationContext))
+        }
+
         $profileDir = Join-Path $env:LocalAppData "ChronometerSteam\\WebView2"
         if (-not (Test-Path $profileDir)) {
             New-Item -ItemType Directory -Path $profileDir -Force | Out-Null
@@ -1715,8 +1821,14 @@ try {
 
         $script:ShellForm.OnWebViewFailed = [System.Action[string]]{
             param($errMsg)
-            try { Set-Content -Path $wvErrorLogPath -Value $errMsg -Encoding UTF8 } catch {}
             $script:UseFallbackEdge = $true
+            try { Set-Content -Path $wvErrorLogPath -Value $errMsg -Encoding UTF8 } catch {}
+            [System.Windows.Forms.MessageBox]::Show(
+                "Не вдалося ініціалізувати безрамкове вікно WebView2.\`n\`nДеталі збережено у: $wvErrorLogPath\`n\`n$errMsg",
+                "Хронометр — Помилка WebView2",
+                [System.Windows.Forms.MessageBoxButtons]::OK,
+                [System.Windows.Forms.MessageBoxIcon]::Error
+            ) | Out-Null
             $script:ShellForm.Close()
         }
 
@@ -1730,55 +1842,13 @@ try {
         [System.Windows.Forms.Application]::Run($script:ShellForm)
     }
 
-    if (-not $webViewReady -or $script:UseFallbackEdge) {
-        $script:ShellForm = $null
-        $script:browserProc = Open-AppWindow
-        $asyncResult = $listener.BeginGetContext($null, $null)
-        $lastHeartbeat = [DateTime]::UtcNow
-        $windowAligned = $false
-        $recheckFrameAt = $null
-
-        while ($listener.IsListening -and -not $script:ShouldExit) {
-            [System.Windows.Forms.Application]::DoEvents()
-
-            if (-not $windowAligned) {
-                $hwnd = Get-AppWindowHandle
-                if ($hwnd -ne [IntPtr]::Zero -and [ChronometerWin32]::IsWindowVisible($hwnd)) {
-                    $bounds = Get-ProportionalBounds
-                    [ChronometerWin32]::SetWindowPos($hwnd, [IntPtr](-2), [int]$bounds.X, [int]$bounds.Y, [int]$bounds.W, [int]$bounds.H, 0x0040) | Out-Null
-                    [ChronometerWin32]::MakeBorderless($hwnd)
-                    $windowAligned = $true
-                    $recheckFrameAt = ([DateTime]::UtcNow).AddMilliseconds(500)
-                }
-            } elseif ($null -ne $recheckFrameAt -and [DateTime]::UtcNow -ge $recheckFrameAt) {
-                $hwnd = Get-AppWindowHandle
-                if ($hwnd -ne [IntPtr]::Zero) {
-                    [ChronometerWin32]::MakeBorderless($hwnd)
-                }
-                $recheckFrameAt = $null
-            }
-
-            if ($asyncResult.AsyncWaitHandle.WaitOne(60)) {
-                $context = $null
-                try {
-                    $context = $listener.EndGetContext($asyncResult)
-                } catch {
-                    break
-                }
-                $asyncResult = $listener.BeginGetContext($null, $null)
-                $lastHeartbeat = [DateTime]::UtcNow
-                Handle-HttpContext $context
-            }
-
-            if (-not $script:HiddenToTray) {
-                $hasLiveWindow = ($script:AppHwnd -ne [IntPtr]::Zero) -and ([ChronometerWin32]::IsWindow($script:AppHwnd))
-                if (-not $hasLiveWindow -and $null -ne $script:browserProc -and $script:browserProc.HasExited) {
-                    if (([DateTime]::UtcNow - $lastHeartbeat).TotalSeconds -gt 3) {
-                        break
-                    }
-                }
-            }
-        }
+    if (-not $webViewReady) {
+        [System.Windows.Forms.MessageBox]::Show(
+            "Не вдалося запустити безрамкове вікно WebView2. Переконайтеся, що розпаковано всю папку Chronometer та встановлено Microsoft Edge WebView2 Runtime.\`n\`nЛог помилки: $wvErrorLogPath",
+            "Хронометр — Помилка запуску",
+            [System.Windows.Forms.MessageBoxButtons]::OK,
+            [System.Windows.Forms.MessageBoxIcon]::Error
+        ) | Out-Null
     }
 } finally {
     if ($null -ne $script:NotifyIcon) {
