@@ -22,6 +22,7 @@ import {
   SettingsDropdownId,
   SettingsDropdownPanel,
 } from './components/SettingsDropdownPanel';
+import { StopwatchLap, StopwatchStatus } from './components/StopwatchView';
 import {
   CountdownTimerItem,
   CustomSoundMeta,
@@ -327,6 +328,16 @@ export default function App() {
     }
   });
   const [slideDirection, setSlideDirection] = useState<number>(1);
+
+  const [stopwatchStatus, setStopwatchStatus] =
+    useState<StopwatchStatus>('idle');
+  const [stopwatchAccumulatedMs, setStopwatchAccumulatedMs] =
+    useState<number>(0);
+  const [stopwatchStartedAt, setStopwatchStartedAt] = useState<number | null>(
+    null
+  );
+  const [stopwatchNow, setStopwatchNow] = useState<number>(() => Date.now());
+  const [stopwatchLaps, setStopwatchLaps] = useState<StopwatchLap[]>([]);
 
   const activeTimer = useMemo(
     () => timers.find((t) => t.id === activeTimerId) ?? timers[0],
@@ -749,6 +760,20 @@ export default function App() {
   }, [hasRunningTimer, fireCompletionAlert]);
 
   useEffect(() => {
+    if (stopwatchStatus !== 'running') return;
+    setStopwatchNow(Date.now());
+    const intervalId = window.setInterval(() => {
+      setStopwatchNow(Date.now());
+    }, 33);
+    return () => window.clearInterval(intervalId);
+  }, [stopwatchStatus]);
+
+  const stopwatchElapsedMs =
+    stopwatchStatus === 'running' && stopwatchStartedAt !== null
+      ? stopwatchAccumulatedMs + Math.max(0, stopwatchNow - stopwatchStartedAt)
+      : stopwatchAccumulatedMs;
+
+  useEffect(() => {
     const anyCompleted = timers.find((t) => t.status === 'completed');
     let nextTitle = 'TimeCore — Годинник і таймер';
 
@@ -843,12 +868,47 @@ export default function App() {
     []
   );
 
-  const handleLabelChange = useCallback(
-    (label: string) => {
-      updateActiveTimer((t) => ({ ...t, label }));
-    },
-    [updateActiveTimer]
-  );
+  const handleStopwatchStart = useCallback(() => {
+    const now = Date.now();
+    setStopwatchAccumulatedMs(0);
+    setStopwatchLaps([]);
+    setStopwatchStartedAt(now);
+    setStopwatchNow(now);
+    setStopwatchStatus('running');
+  }, []);
+
+  const handleStopwatchPause = useCallback(() => {
+    if (stopwatchStatus !== 'running' || stopwatchStartedAt === null) return;
+    const elapsed = stopwatchAccumulatedMs + Math.max(0, Date.now() - stopwatchStartedAt);
+    setStopwatchAccumulatedMs(elapsed);
+    setStopwatchStartedAt(null);
+    setStopwatchStatus('paused');
+  }, [stopwatchStatus, stopwatchStartedAt, stopwatchAccumulatedMs]);
+
+  const handleStopwatchResume = useCallback(() => {
+    const now = Date.now();
+    setStopwatchStartedAt(now);
+    setStopwatchNow(now);
+    setStopwatchStatus('running');
+  }, []);
+
+  const handleStopwatchLap = useCallback(() => {
+    if (stopwatchStatus !== 'running' || stopwatchStartedAt === null) return;
+    const totalMs =
+      stopwatchAccumulatedMs + Math.max(0, Date.now() - stopwatchStartedAt);
+    setStopwatchLaps((prev) => {
+      const prevTotal = prev.length > 0 ? prev[0].totalMs : 0;
+      const lapMs = Math.max(0, totalMs - prevTotal);
+      return [{ id: prev.length + 1, totalMs, lapMs }, ...prev];
+    });
+  }, [stopwatchStatus, stopwatchStartedAt, stopwatchAccumulatedMs]);
+
+  const handleStopwatchReset = useCallback(() => {
+    setStopwatchStatus('idle');
+    setStopwatchAccumulatedMs(0);
+    setStopwatchStartedAt(null);
+    setStopwatchLaps([]);
+  }, []);
 
   const handleSetDuration = useCallback(
     (seconds: number) => {
@@ -2192,7 +2252,6 @@ export default function App() {
           onSelectTimer={handleSelectTimer}
           onAddTimer={handleAddTimer}
           onDeleteTimer={handleDeleteTimer}
-          onLabelChange={handleLabelChange}
           onSetDuration={handleSetDuration}
           onAdjustRemaining={handleAdjustRemaining}
           onStart={handleStart}
@@ -2206,6 +2265,14 @@ export default function App() {
           onUpdateQuickAddOption={handleUpdateQuickAddOption}
           onDeleteQuickAddOption={handleDeleteQuickAddOption}
           onResetQuickAddOptions={handleResetQuickAddOptions}
+          stopwatchStatus={stopwatchStatus}
+          stopwatchElapsedMs={stopwatchElapsedMs}
+          stopwatchLaps={stopwatchLaps}
+          onStopwatchStart={handleStopwatchStart}
+          onStopwatchPause={handleStopwatchPause}
+          onStopwatchResume={handleStopwatchResume}
+          onStopwatchLap={handleStopwatchLap}
+          onStopwatchReset={handleStopwatchReset}
         />
       </main>
     </div>

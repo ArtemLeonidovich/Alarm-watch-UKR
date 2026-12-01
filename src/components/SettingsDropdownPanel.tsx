@@ -3,7 +3,7 @@ import { AnimatePresence, motion } from 'motion/react';
 import {
   ChevronDown,
   Clock,
-  GitBranch,
+  Info,
   Monitor,
   Settings,
   SlidersHorizontal,
@@ -222,9 +222,9 @@ export const SettingsDropdownPanel = memo(function SettingsDropdownPanel({
 
   const windowsSummary = isWindowsHost
     ? autostartEnabled
-      ? 'Chronometer.exe · Автозапуск увімк.'
-      : 'Chronometer.exe · Автозапуск вимк.'
-    : 'Chronometer.exe · Windows 10 / 11';
+      ? 'TimeCore.exe · Автозапуск увімк.'
+      : 'TimeCore.exe · Автозапуск вимк.'
+    : 'TimeCore.exe · Windows 10 / 11';
 
   return (
     <section
@@ -319,10 +319,10 @@ export const SettingsDropdownPanel = memo(function SettingsDropdownPanel({
         <SettingsDropdownRow
           id="updates"
           sectionAnchorId="updates-section"
-          title="Оновлення програми"
+          title="Про програму"
           summary={updatesSummary}
           summaryHighlight={hasUpdateAvailable}
-          icon={<GitBranch className="w-4 h-4" />}
+          icon={<Info className="w-4 h-4" />}
           isOpen={openSections.updates}
           onToggle={onToggleSection}
         >

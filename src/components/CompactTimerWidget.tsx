@@ -317,11 +317,13 @@ export const CompactTimerWidget = memo(function CompactTimerWidget({
               stroke={
                 activeTimer.status === 'completed'
                   ? '#cd412b'
-                  : activeTimer.status === 'paused'
-                  ? '#e5a93c'
-                  : activeTimer.status === 'running'
-                  ? '#66c0f4'
-                  : '#1a9fff'
+                  : activeTimer.status === 'idle'
+                  ? '#1a9fff'
+                  : progressRatio <= 1 / 12
+                  ? '#f97316'
+                  : progressRatio <= 0.25
+                  ? '#facc15'
+                  : '#66c0f4'
               }
               strokeWidth="6"
               strokeLinecap="round"

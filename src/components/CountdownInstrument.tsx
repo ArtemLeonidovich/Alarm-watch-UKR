@@ -1,10 +1,10 @@
 import { useRef, useState } from 'react';
 import {
+  Bell,
   BellRing,
   Check,
   ChevronLeft,
   ChevronRight,
-  Mic,
   Minus,
   Pause,
   Pencil,
@@ -28,6 +28,15 @@ import {
   AssistantClientAction,
   GeminiVoiceAssistantBar,
 } from './GeminiVoiceAssistantBar';
+import {
+  SteamFreeGamesBar,
+  useSteamFreeGames,
+} from './SteamFreeGamesBar';
+import {
+  StopwatchLap,
+  StopwatchStatus,
+  StopwatchView,
+} from './StopwatchView';
 
 interface CountdownInstrumentProps {
   timers: CountdownTimerItem[];
@@ -39,7 +48,6 @@ interface CountdownInstrumentProps {
   onSelectTimer: (id: string, directionHint?: number) => void;
   onAddTimer: () => void;
   onDeleteTimer: (id: string) => void;
-  onLabelChange: (label: string) => void;
   onSetDuration: (seconds: number) => void;
   onAdjustRemaining: (deltaSeconds: number) => void;
   onStart: () => void;
@@ -53,6 +61,15 @@ interface CountdownInstrumentProps {
   onUpdateQuickAddOption: (id: string, label: string, deltaSeconds: number) => void;
   onDeleteQuickAddOption: (id: string) => void;
   onResetQuickAddOptions: () => void;
+  // Stopwatch
+  stopwatchStatus: StopwatchStatus;
+  stopwatchElapsedMs: number;
+  stopwatchLaps: StopwatchLap[];
+  onStopwatchStart: () => void;
+  onStopwatchPause: () => void;
+  onStopwatchResume: () => void;
+  onStopwatchLap: () => void;
+  onStopwatchReset: () => void;
 }
 
 const FINISH_TIME_24H = new Intl.DateTimeFormat('uk-UA', {
@@ -102,7 +119,6 @@ export function CountdownInstrument({
   onSelectTimer,
   onAddTimer,
   onDeleteTimer,
-  onLabelChange,
   onSetDuration,
   onAdjustRemaining,
   onStart,
@@ -116,8 +132,20 @@ export function CountdownInstrument({
   onUpdateQuickAddOption,
   onDeleteQuickAddOption,
   onResetQuickAddOptions,
+  stopwatchStatus,
+  stopwatchElapsedMs,
+  stopwatchLaps,
+  onStopwatchStart,
+  onStopwatchPause,
+  onStopwatchResume,
+  onStopwatchLap,
+  onStopwatchReset,
 }: CountdownInstrumentProps) {
   const prefersReducedMotion = useReducedMotion();
+
+  const [activeInstrumentTab, setActiveInstrumentTab] = useState<
+    'timer' | 'stopwatch'
+  >('timer');
 
   const activeIndex = Math.max(
     0,
@@ -129,6 +157,8 @@ export function CountdownInstrument({
   const [isVoiceOpen, setIsVoiceOpen] = useState(false);
   const [isVoiceListening, setIsVoiceListening] = useState(false);
   const [voiceTriggerNonce, setVoiceTriggerNonce] = useState(0);
+  const [isSteamOpen, setIsSteamOpen] = useState(false);
+  const steamFeed = useSteamFreeGames();
 
   const [isEditingQuickAdd, setIsEditingQuickAdd] = useState(false);
   const [quickAddFormMode, setQuickAddFormMode] = useState<'closed' | 'add' | 'edit'>('closed');
@@ -352,152 +382,281 @@ export function CountdownInstrument({
       aria-label="Зворотній таймер"
       className="rounded-md steam-panel-hero border border-[#2a3f5a] p-6 sm:p-7 shadow-xl shadow-black/30 flex flex-col justify-between"
     >
-      {/* Panel Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-[#2a3f5a]/80">
-        <div>
-          <h1 className="font-display text-xl sm:text-2xl font-semibold tracking-tight text-white">
-            Зворотній таймер
-          </h1>
-          <p className="mt-1 text-sm text-[#8f98a0]">
-            {status === 'idle' && 'Встановіть тривалість відліку та запустіть таймер'}
-            {status === 'running' &&
-              (formattedFinishTime
-                ? `Відлік триває · Завершення о ${formattedFinishTime}`
-                : 'Відлік триває')}
-            {status === 'paused' && 'Таймер на паузі'}
-            {status === 'completed' && 'Відлік завершено — час вийшов'}
+      {/* Panel Header with Timer / Stopwatch Tabs & Circular Mobile Gemini Button */}
+      <div className="flex items-start sm:items-center justify-between gap-4 pb-4 border-b border-[#2a3f5a]/80">
+        <div className="min-w-0">
+          <div
+            role="tablist"
+            aria-label="Режим інструменту"
+            className="inline-flex flex-wrap items-center gap-1.5 rounded-md bg-[#0e141b] border border-[#233346] p-1"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeInstrumentTab === 'timer'}
+              onClick={() => setActiveInstrumentTab('timer')}
+              className={`min-h-[36px] px-3.5 py-1.5 rounded text-sm sm:text-base font-display font-semibold tracking-tight flex items-center gap-2 transition-colors whitespace-nowrap cursor-pointer ${
+                activeInstrumentTab === 'timer'
+                  ? 'bg-[#233a51] text-white shadow-sm shadow-black/30'
+                  : 'text-[#8f98a0] hover:text-[#c7d5e0]'
+              }`}
+            >
+              <span>Зворотній таймер</span>
+              {activeInstrumentTab !== 'timer' &&
+                timers.some((t) => t.status === 'running') && (
+                  <span
+                    className="w-2 h-2 rounded-full bg-[#66c0f4] animate-pulse"
+                    aria-hidden="true"
+                  />
+                )}
+            </button>
+
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeInstrumentTab === 'stopwatch'}
+              onClick={() => setActiveInstrumentTab('stopwatch')}
+              className={`min-h-[36px] px-3.5 py-1.5 rounded text-sm sm:text-base font-display font-semibold tracking-tight flex items-center gap-2 transition-colors whitespace-nowrap cursor-pointer ${
+                activeInstrumentTab === 'stopwatch'
+                  ? 'bg-[#233a51] text-white shadow-sm shadow-black/30'
+                  : 'text-[#8f98a0] hover:text-[#c7d5e0]'
+              }`}
+            >
+              <span>Секундомір</span>
+              {activeInstrumentTab !== 'stopwatch' &&
+                stopwatchStatus === 'running' && (
+                  <span
+                    className="w-2 h-2 rounded-full bg-[#8ed629] animate-pulse"
+                    aria-hidden="true"
+                  />
+                )}
+            </button>
+          </div>
+
+          <p className="mt-2 text-xs sm:text-sm text-[#8f98a0]">
+            {activeInstrumentTab === 'timer' ? (
+              <>
+                {status === 'idle' &&
+                  'Встановіть тривалість відліку та запустіть таймер'}
+                {status === 'running' &&
+                  (formattedFinishTime
+                    ? `Відлік триває · Завершення о ${formattedFinishTime}`
+                    : 'Відлік триває')}
+                {status === 'paused' && 'Таймер на паузі'}
+                {status === 'completed' && 'Відлік завершено — час вийшов'}
+              </>
+            ) : (
+              <>
+                {stopwatchStatus === 'idle' &&
+                  'Натисніть «Старт» для вимірювання часу'}
+                {stopwatchStatus === 'running' &&
+                  'Секундомір веде точний відлік часу'}
+                {stopwatchStatus === 'paused' && 'Секундомір на паузі'}
+              </>
+            )}
           </p>
         </div>
 
-        <div className="flex flex-wrap sm:flex-nowrap items-center gap-2.5">
-          <div className="flex-1 sm:w-48">
-            <label htmlFor="timer-label-input" className="sr-only">
-              Назва таймера
-            </label>
-            <input
-              id="timer-label-input"
-              type="text"
-              value={timerLabel}
-              onChange={(e) => onLabelChange(e.target.value)}
-              maxLength={40}
-              placeholder="Назва сесії (напр. Рейд)"
-              className="w-full h-10 px-3 text-sm rounded bg-[#0e141b] border border-[#2a3f5a] text-[#f3f4f6] placeholder:text-[#5c6874] focus:outline-none focus:border-[#66c0f4] transition-colors"
-            />
-          </div>
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => {
+              const next = !isSteamOpen;
+              setIsSteamOpen(next);
+              if (next && !isVoiceListening) {
+                setIsVoiceOpen(false);
+              }
+            }}
+            aria-expanded={isSteamOpen}
+            aria-label={
+              steamFeed.unreadCount > 0
+                ? `Сповіщення Steam: ${steamFeed.unreadCount} нових роздач ігор`
+                : 'Сповіщення про безкоштовні ігри в Steam'
+            }
+            title={
+              steamFeed.unreadCount > 0
+                ? `Роздачі Steam (${steamFeed.unreadCount} нових)`
+                : 'Безкоштовні ігри в Steam'
+            }
+            className={`relative w-11 h-11 rounded-full flex items-center justify-center border transition-all shrink-0 cursor-pointer ${
+              steamFeed.unreadCount > 0
+                ? 'bg-gradient-to-br from-[#2a4d1e] via-[#1f3b16] to-[#13260e] border-[#8ed629] text-[#b8f35c] shadow-[0_0_18px_rgba(142,214,41,0.45)] hover:scale-105'
+                : isSteamOpen
+                ? 'bg-gradient-to-br from-[#233d5c] via-[#1c324e] to-[#132236] border-[#66c0f4] text-white shadow-[0_0_16px_rgba(102,192,244,0.3)]'
+                : 'bg-gradient-to-br from-[#1b2b3e] via-[#152233] to-[#0e1722] hover:from-[#223751] hover:to-[#152334] border-[#2a3f5a] hover:border-[#66c0f4] text-[#8f98a0] hover:text-white shadow-md shadow-black/35 hover:scale-105'
+            }`}
+          >
+            {steamFeed.unreadCount > 0 && (
+              <span
+                className="absolute inset-0 rounded-full border-2 border-[#8ed629]/60 animate-ping"
+                aria-hidden="true"
+              />
+            )}
+            {steamFeed.unreadCount > 0 ? (
+              <BellRing className="w-5 h-5 relative z-10" />
+            ) : (
+              <Bell className="w-5 h-5 relative z-10" />
+            )}
+            {steamFeed.unreadCount > 0 && (
+              <span
+                aria-hidden="true"
+                className="absolute -top-1 -right-1 z-20 min-w-[18px] h-[18px] px-1 rounded-full bg-[#8ed629] text-[#0e141b] text-[10px] font-bold font-mono tabular-nums flex items-center justify-center shadow-sm shadow-black/50"
+              >
+                {steamFeed.unreadCount > 9 ? '9+' : steamFeed.unreadCount}
+              </span>
+            )}
+          </button>
 
           <button
             type="button"
             onClick={() => {
               unlockVoicePlayback();
+              setIsSteamOpen(false);
               if (!isVoiceOpen) {
                 setIsVoiceOpen(true);
               }
               setVoiceTriggerNonce((n) => n + 1);
             }}
             aria-expanded={isVoiceOpen}
-            title="Голосовий помічник Gemini"
-            className={`min-h-[40px] px-3.5 py-2 rounded text-xs font-medium border flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+            aria-label={isVoiceListening ? 'Слухаю Gemini...' : 'Голос Gemini'}
+            title={isVoiceListening ? 'Слухаю...' : 'Голосовий помічник Gemini'}
+            className={`relative w-11 h-11 rounded-full flex items-center justify-center border transition-all shrink-0 cursor-pointer ${
               isVoiceListening
-                ? 'bg-[#cd412b] border-[#f06b55] text-white'
+                ? 'bg-gradient-to-br from-[#cd412b] to-[#9b2b1a] border-[#ff8b78] text-white shadow-[0_0_18px_rgba(205,65,43,0.45)] scale-105'
                 : isVoiceOpen
-                ? 'bg-[#2a475e] border-[#66c0f4]/70 text-white'
-                : 'bg-[#141c26] hover:bg-[#2a475e] border-[#2a3f5a] hover:border-[#66c0f4]/50 text-[#66c0f4] hover:text-white'
+                ? 'bg-gradient-to-br from-[#233d5c] via-[#1c324e] to-[#132236] border-[#66c0f4] text-white shadow-[0_0_16px_rgba(102,192,244,0.3)]'
+                : 'bg-gradient-to-br from-[#1b2b3e] via-[#152233] to-[#0e1722] hover:from-[#223751] hover:to-[#152334] border-[#4285f4]/50 hover:border-[#66c0f4] shadow-md shadow-black/35 hover:scale-105'
             }`}
           >
-            <Mic className="w-4 h-4 shrink-0" />
-            <span>{isVoiceListening ? 'Слухаю...' : 'Голос Gemini'}</span>
+            {isVoiceListening && (
+              <span
+                className="absolute inset-0 rounded-full border-2 border-[#ff8b78]/70 animate-ping"
+                aria-hidden="true"
+              />
+            )}
+            <svg
+              viewBox="0 0 24 24"
+              className="w-5 h-5 relative z-10"
+              aria-hidden="true"
+            >
+              <defs>
+                <linearGradient
+                  id="gemini-mobile-sparkle"
+                  x1="2"
+                  y1="2"
+                  x2="22"
+                  y2="22"
+                  gradientUnits="userSpaceOnUse"
+                >
+                  <stop offset="0%" stopColor="#9B72CB" />
+                  <stop offset="50%" stopColor="#4285F4" />
+                  <stop offset="100%" stopColor="#66C0F4" />
+                </linearGradient>
+              </defs>
+              <path
+                d="M12 2C12.45 7.35 16.65 11.55 22 12C16.65 12.45 12.45 16.65 12 22C11.55 16.65 7.35 12.45 2 12C7.35 11.55 11.55 7.35 12 2Z"
+                fill={isVoiceListening ? '#ffffff' : 'url(#gemini-mobile-sparkle)'}
+              />
+            </svg>
           </button>
         </div>
       </div>
 
-      {/* Multi-Timer Workspace Strip */}
-      <div
-        role="tablist"
-        aria-label="Вікна таймерів"
-        className="flex flex-wrap items-center gap-2 py-3 border-b border-[#2a3f5a]/60"
-      >
-        {timers.map((item, idx) => {
-          const isActive = item.id === activeTimer.id;
-          const itemDisplaySecs =
-            item.status === 'idle'
-              ? item.initialSeconds
-              : Math.ceil(item.remainingMs / 1000);
-          const itemLabel = item.label.trim() || `Таймер ${idx + 1}`;
+      {activeInstrumentTab === 'timer' && (
+        <div
+          role="tablist"
+          aria-label="Вікна таймерів"
+          className="flex flex-wrap items-center gap-2 py-3 border-b border-[#2a3f5a]/60"
+        >
+          {timers.map((item, idx) => {
+            const isActive = item.id === activeTimer.id;
+            const itemDisplaySecs =
+              item.status === 'idle'
+                ? item.initialSeconds
+                : Math.ceil(item.remainingMs / 1000);
+            const itemLabel = item.label.trim() || `Таймер ${idx + 1}`;
 
-          const statusTimeColor =
-            item.status === 'completed'
-              ? 'text-[#f06b55]'
-              : item.status === 'running'
-              ? 'text-[#66c0f4]'
-              : item.status === 'paused'
-              ? 'text-[#e5a93c]'
-              : isActive
-              ? 'text-[#c7d5e0]'
-              : 'text-[#8f98a0]';
+            const statusTimeColor =
+              item.status === 'completed'
+                ? 'text-[#f06b55]'
+                : item.status === 'running'
+                ? 'text-[#66c0f4]'
+                : item.status === 'paused'
+                ? 'text-[#e5a93c]'
+                : isActive
+                ? 'text-[#c7d5e0]'
+                : 'text-[#8f98a0]';
 
-          return (
-            <div
-              key={item.id}
-              className={`inline-flex items-center rounded border transition-colors ${
-                isActive
-                  ? 'bg-[#233a51] border-[#66c0f4]/75 text-white shadow-sm shadow-black/25'
-                  : item.status === 'completed'
-                  ? 'bg-[#2b1a1d] border-[#cd412b]/75 text-[#f3f4f6]'
-                  : 'bg-[#141c26] hover:bg-[#1c2836] border-[#2a3f5a] text-[#b8bcbf] hover:text-white'
-              }`}
-            >
-              <button
-                type="button"
-                role="tab"
-                aria-selected={isActive}
-                onClick={(e) => {
-                  if (isActive) return;
-                  let directionHint = idx > activeIndex ? 1 : -1;
-                  if (stageRef.current && e.clientX > 0) {
-                    const rect = stageRef.current.getBoundingClientRect();
-                    const relX = (e.clientX - rect.left) / Math.max(1, rect.width);
-                    if (idx === activeIndex) {
-                      directionHint = relX < 0.5 ? -1 : 1;
-                    }
-                  }
-                  onSelectTimer(item.id, directionHint);
-                }}
-                className="min-h-[38px] px-3 py-1.5 flex items-center gap-2 text-xs font-medium whitespace-nowrap cursor-pointer"
+            return (
+              <div
+                key={item.id}
+                className={`inline-flex items-center rounded border transition-colors ${
+                  isActive
+                    ? 'bg-[#233a51] border-[#66c0f4]/75 text-white shadow-sm shadow-black/25'
+                    : item.status === 'completed'
+                    ? 'bg-[#2b1a1d] border-[#cd412b]/75 text-[#f3f4f6]'
+                    : 'bg-[#141c26] hover:bg-[#1c2836] border-[#2a3f5a] text-[#b8bcbf] hover:text-white'
+                }`}
               >
-                <span className="max-w-[110px] truncate">{itemLabel}</span>
-                <span className={`font-mono tabular-nums text-[11px] ${statusTimeColor}`}>
-                  {formatCompactDuration(itemDisplaySecs)}
-                </span>
-              </button>
-
-              {hasMultipleTimers && (
                 <button
                   type="button"
-                  onClick={() => onDeleteTimer(item.id)}
-                  aria-label={`Закрити ${itemLabel}`}
-                  title={`Видалити ${itemLabel}`}
-                  className="min-h-[38px] pr-2 pl-1 text-[#8f98a0] hover:text-[#f06b55] transition-colors cursor-pointer"
+                  role="tab"
+                  aria-selected={isActive}
+                  onClick={(e) => {
+                    if (isActive) return;
+                    let directionHint = idx > activeIndex ? 1 : -1;
+                    if (stageRef.current && e.clientX > 0) {
+                      const rect = stageRef.current.getBoundingClientRect();
+                      const relX = (e.clientX - rect.left) / Math.max(1, rect.width);
+                      if (idx === activeIndex) {
+                        directionHint = relX < 0.5 ? -1 : 1;
+                      }
+                    }
+                    onSelectTimer(item.id, directionHint);
+                  }}
+                  className="min-h-[38px] px-3 py-1.5 flex items-center gap-2 text-xs font-medium whitespace-nowrap cursor-pointer"
                 >
-                  <X className="w-3.5 h-3.5" />
+                  <span className="max-w-[110px] truncate">{itemLabel}</span>
+                  <span className={`font-mono tabular-nums text-[11px] ${statusTimeColor}`}>
+                    {formatCompactDuration(itemDisplaySecs)}
+                  </span>
                 </button>
-              )}
-            </div>
-          );
-        })}
 
-        {timers.length < 10 && (
-          <button
-            type="button"
-            onClick={onAddTimer}
-            aria-label="Додати ще один таймер"
-            title="Додати новий таймер"
-            className="min-h-[38px] px-3 py-1.5 rounded bg-[#141c26] hover:bg-[#2a475e] border border-[#2a3f5a] hover:border-[#66c0f4]/60 text-[#66c0f4] hover:text-white text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            <span>{timers.length === 1 ? 'Додати таймер' : 'Ще'}</span>
-          </button>
-        )}
-      </div>
+                {hasMultipleTimers && (
+                  <button
+                    type="button"
+                    onClick={() => onDeleteTimer(item.id)}
+                    aria-label={`Закрити ${itemLabel}`}
+                    title={`Видалити ${itemLabel}`}
+                    className="min-h-[38px] pr-2 pl-1 text-[#8f98a0] hover:text-[#f06b55] transition-colors cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+            );
+          })}
+
+          {timers.length < 10 && (
+            <button
+              type="button"
+              onClick={onAddTimer}
+              aria-label="Додати ще один таймер"
+              title="Додати новий таймер"
+              className="min-h-[38px] px-3 py-1.5 rounded bg-[#141c26] hover:bg-[#2a475e] border border-[#2a3f5a] hover:border-[#66c0f4]/60 text-[#66c0f4] hover:text-white text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>{timers.length === 1 ? 'Додати таймер' : 'Ще'}</span>
+            </button>
+          )}
+        </div>
+      )}
+
+      <SteamFreeGamesBar
+        isOpen={isSteamOpen}
+        feed={steamFeed}
+        onClose={() => setIsSteamOpen(false)}
+      />
 
       <GeminiVoiceAssistantBar
         isOpen={isVoiceOpen}
@@ -507,12 +666,29 @@ export function CountdownInstrument({
         remainingSeconds={remainingSeconds}
         timerLabel={timerLabel}
         onListeningChange={setIsVoiceListening}
-        onExecuteActions={onExecuteAssistantActions}
+        onExecuteActions={(actions) => {
+          setActiveInstrumentTab('timer');
+          onExecuteAssistantActions(actions);
+        }}
         onClose={() => {
           setIsVoiceListening(false);
           setIsVoiceOpen(false);
         }}
       />
+
+      {activeInstrumentTab === 'stopwatch' ? (
+        <StopwatchView
+          status={stopwatchStatus}
+          elapsedMs={stopwatchElapsedMs}
+          laps={stopwatchLaps}
+          onStart={onStopwatchStart}
+          onPause={onStopwatchPause}
+          onResume={onStopwatchResume}
+          onLap={onStopwatchLap}
+          onReset={onStopwatchReset}
+        />
+      ) : (
+        <>
 
       {/* Directional Cursor-Aware Timer Viewport */}
       <div
@@ -670,11 +846,13 @@ export function CountdownInstrument({
                     stroke={
                       status === 'completed'
                         ? '#cd412b'
-                        : status === 'paused'
-                        ? '#e5a93c'
-                        : status === 'running'
-                        ? '#66c0f4'
-                        : '#1a9fff'
+                        : status === 'idle'
+                        ? '#1a9fff'
+                        : progress <= 1 / 12
+                        ? '#f97316'
+                        : progress <= 0.25
+                        ? '#facc15'
+                        : '#66c0f4'
                     }
                     strokeWidth="8"
                     strokeLinecap="round"
@@ -1146,6 +1324,8 @@ export function CountdownInstrument({
           )}
         </div>
       </div>
+        </>
+      )}
     </section>
   );
 }

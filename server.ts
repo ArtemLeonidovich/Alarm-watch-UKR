@@ -9,6 +9,7 @@ import {
   processVoiceOrTextCommand,
   type TimerContextPayload,
 } from './src/server/geminiAssistant.ts';
+import { fetchSteamFreeGames } from './src/server/steamFreeGames.ts';
 import { LOCKED_GITHUB_REPO_SLUG } from './src/utils/githubUpdate.ts';
 import { buildTimeCoreExe } from './src/windows/peLauncherBuilder.ts';
 import {
@@ -119,6 +120,20 @@ async function startServer() {
           : 'Не вдалося обробити голосову команду Gemini.';
       const status = message.includes('GEMINI_API_KEY') ? 503 : 500;
       res.status(status).json({ error: message });
+    }
+  });
+
+  // Steam free games RSS aggregator endpoint
+  app.get('/api/steam/free-games', async (req, res) => {
+    try {
+      const force = req.query.force === '1' || req.query.force === 'true';
+      const data = await fetchSteamFreeGames(force);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(data);
+    } catch {
+      res.status(502).json({
+        error: 'Не вдалося завантажити роздачі зі спільнот Steam.',
+      });
     }
   });
 

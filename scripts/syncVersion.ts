@@ -87,27 +87,34 @@ export function readPackageVersion(rootDir: string): string {
 function readVersionTs(rootDir: string): {
   version: string | null;
   fingerprint: string | null;
+  lastUpdatedAt: string | null;
 } {
   try {
     const versionTsPath = path.join(rootDir, 'src', 'version.ts');
     if (!fs.existsSync(versionTsPath)) {
-      return { version: null, fingerprint: null };
+      return { version: null, fingerprint: null, lastUpdatedAt: null };
     }
     const content = fs.readFileSync(versionTsPath, 'utf8');
     const verMatch = content.match(/APP_VERSION\s*=\s*['"]([^'"]+)['"]/);
     const fpMatch = content.match(/SOURCE_FINGERPRINT\s*=\s*['"]([^'"]*)['"]/);
+    const updatedMatch = content.match(/LAST_UPDATED_AT\s*=\s*['"]([^'"]*)['"]/);
     return {
       version: verMatch ? verMatch[1] : null,
       fingerprint: fpMatch ? fpMatch[1] : null,
+      lastUpdatedAt: updatedMatch ? updatedMatch[1] : null,
     };
   } catch {
-    return { version: null, fingerprint: null };
+    return { version: null, fingerprint: null, lastUpdatedAt: null };
   }
 }
 
 export function syncAppVersion(rootDir: string): string {
   const pkgVersion = readPackageVersion(rootDir);
-  const { version: tsVersion, fingerprint: savedFingerprint } = readVersionTs(rootDir);
+  const {
+    version: tsVersion,
+    fingerprint: savedFingerprint,
+    lastUpdatedAt: savedLastUpdatedAt,
+  } = readVersionTs(rootDir);
 
   let effectiveVersion = pkgVersion;
   if (tsVersion && parseSemver(tsVersion) && compareSemver(tsVersion, pkgVersion) > 0) {
@@ -128,16 +135,23 @@ export function syncAppVersion(rootDir: string): string {
       nextVersion = incrementPatch(effectiveVersion);
     }
 
+    const nextLastUpdatedAt =
+      codeChanged || !savedLastUpdatedAt
+        ? new Date().toISOString()
+        : savedLastUpdatedAt;
+
     const versionTsPath = path.join(rootDir, 'src', 'version.ts');
     const nextVersionTsContent =
       `// Автоматично синхронізується при кожній правці коду\n` +
       `export const APP_VERSION = '${nextVersion}';\n` +
-      `export const SOURCE_FINGERPRINT = '${currentFingerprint}';\n`;
+      `export const SOURCE_FINGERPRINT = '${currentFingerprint}';\n` +
+      `export const LAST_UPDATED_AT = '${nextLastUpdatedAt}';\n`;
 
     if (
       codeChanged ||
       tsVersion !== nextVersion ||
-      savedFingerprint !== currentFingerprint
+      savedFingerprint !== currentFingerprint ||
+      savedLastUpdatedAt !== nextLastUpdatedAt
     ) {
       fs.writeFileSync(versionTsPath, nextVersionTsContent, 'utf8');
     }

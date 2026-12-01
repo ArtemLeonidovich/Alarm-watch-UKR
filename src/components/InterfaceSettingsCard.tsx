@@ -1,5 +1,6 @@
 import { memo } from 'react';
 import { Check, RefreshCw, RotateCcw } from 'lucide-react';
+import { LAST_UPDATED_AT } from '../version';
 import {
   GitHubUpdateCheckResult,
   incrementAppVersion,
@@ -176,14 +177,46 @@ export const AppUpdateSettingsBody = memo(function AppUpdateSettingsBody({
   onApplyUpdate,
 }: AppUpdateSettingsBodyProps) {
   const nextVersion = incrementAppVersion(appVersion);
+  const lastUpdateTimeStr = formatCommitDate(
+    updateCheckResult?.commitDate || LAST_UPDATED_AT
+  );
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#8f98a0]">
-        <span>Поточна встановлена версія програми</span>
-        <span className="font-mono tabular-nums text-[#c7d5e0]">
-          Версія {appVersion}{installedSha ? ` · ${installedSha.slice(0, 7)}` : ''}
-        </span>
+      {/* About App Block */}
+      <div className="rounded steam-well border border-[#233346] p-4 space-y-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <img
+              src="/assets/aistudio/TimeCore_Icon_ea425a8a.png"
+              alt="TimeCore"
+              className="w-6 h-6 rounded object-contain shrink-0"
+              draggable={false}
+            />
+            <span className="font-display text-sm font-semibold text-white">
+              TimeCore
+            </span>
+          </div>
+          <span className="font-mono text-xs tabular-nums text-[#66c0f4]">
+            Версія {appVersion}{installedSha ? ` · ${installedSha.slice(0, 7)}` : ''}
+          </span>
+        </div>
+
+        <p className="text-xs text-[#c7d5e0] leading-relaxed">
+          Точний годинник, зворотній таймер і секундомір зі звуковими сповіщеннями та голосовим керуванням.
+        </p>
+
+        <div className="pt-2 border-t border-[#233346]/70 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <span className="text-[#8f98a0]">
+            Останній апдейт:{' '}
+            <span className="text-[#c7d5e0] font-mono tabular-nums">
+              {lastUpdateTimeStr || 'Невідомо'}
+            </span>
+          </span>
+          <span className="text-[#66c0f4] font-medium">
+            Developed by Artem Leonidovych
+          </span>
+        </div>
       </div>
 
       {/* Auto-update Checkbox */}

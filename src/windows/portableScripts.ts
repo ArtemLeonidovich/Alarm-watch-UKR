@@ -763,6 +763,194 @@ $script:UseFallbackEdge = $false
 $script:WvAssemblyResolverRegistered = $false
 $script:WvCoreAsm = $null
 $script:WvWinFormsAsm = $null
+$script:SteamFreeCache = $null
+$script:SteamFreeCacheAt = [DateTime]::MinValue
+
+function Unwrap-SteamGroupUrl([string]$rawHref) {
+    if ([string]::IsNullOrWhiteSpace($rawHref)) { return $null }
+    $cleaned = [System.Net.WebUtility]::HtmlDecode($rawHref).Trim()
+    if ($cleaned -notmatch '^https?://') { return $null }
+    try {
+        $uri = New-Object System.Uri($cleaned)
+        if ($uri.Host.ToLowerInvariant().EndsWith("steamcommunity.com") -and $uri.AbsolutePath.StartsWith("/linkfilter")) {
+            $m = [regex]::Match($uri.Query, '(?:^|[?&])(?:u|url)=([^&]+)')
+            if ($m.Success) {
+                $target = [Uri]::UnescapeDataString($m.Groups[1].Value)
+                if ($target -match '^https?://') {
+                    $cleaned = $target
+                }
+            }
+        }
+        $finalUri = New-Object System.Uri($cleaned)
+        if ((-not [string]::IsNullOrEmpty($finalUri.UserInfo)) -or $finalUri.AbsoluteUri.Contains("@")) {
+            if ([string]::IsNullOrEmpty($finalUri.AbsolutePath) -or $finalUri.AbsolutePath -eq "/") {
+                return $null
+            }
+        }
+        return $finalUri.AbsoluteUri
+    } catch {
+        return $null
+    }
+}
+
+function Get-SteamFreeGamesData([bool]$Force) {
+    $nowUtc = [DateTime]::UtcNow
+    if (-not $Force -and $null -ne $script:SteamFreeCache -and (($nowUtc - $script:SteamFreeCacheAt).TotalMinutes -lt 3)) {
+        return $script:SteamFreeCache
+    }
+
+    $groupsDef = @(
+        @{ slug = "freegamesfinders"; name = "Free Games Finders"; url = "https://steamcommunity.com/groups/freegamesfinders"; rssUrl = "https://steamcommunity.com/groups/freegamesfinders/rss/" },
+        @{ slug = "freeegames"; name = "FREE GAMES! GIVEAWAYS!"; url = "https://steamcommunity.com/groups/freeegames"; rssUrl = "https://steamcommunity.com/groups/freeegames/rss/" }
+    )
+
+    $epoch = New-Object DateTime 1970, 1, 1, 0, 0, 0, ([System.DateTimeKind]::Utc)
+    $allItems = New-Object 'System.Collections.Generic.List[object]'
+    $groupStatuses = New-Object 'System.Collections.Generic.List[object]'
+
+    foreach ($grp in $groupsDef) {
+        $groupOk = $false
+        $wc = New-Object System.Net.WebClient
+        $wc.Encoding = [System.Text.Encoding]::UTF8
+        $wc.Headers.Add("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
+        $wc.Headers.Add("Accept", "application/rss+xml, application/xml, text/xml")
+        try {
+            $xmlText = $wc.DownloadString($grp.rssUrl)
+            $xmlDoc = New-Object System.Xml.XmlDocument
+            $xmlDoc.LoadXml($xmlText)
+            $nodes = $xmlDoc.SelectNodes("//item")
+            $groupOk = $true
+            $count = 0
+            if ($null -ne $nodes) {
+                foreach ($node in $nodes) {
+                    if ($count -ge 8) { break }
+                    $tNode = $node.SelectSingleNode("title")
+                    $dNode = $node.SelectSingleNode("description")
+                    $lNode = $node.SelectSingleNode("link")
+                    $gNode = $node.SelectSingleNode("guid")
+                    $pNode = $node.SelectSingleNode("pubDate")
+
+                    $title = if ($null -ne $tNode) { [System.Net.WebUtility]::HtmlDecode([string]$tNode.InnerText).Trim() } else { "" }
+                    if ([string]::IsNullOrWhiteSpace($title)) { continue }
+
+                    $rawDesc = if ($null -ne $dNode) { [string]$dNode.InnerText } else { "" }
+                    $decodedDesc = [System.Net.WebUtility]::HtmlDecode($rawDesc)
+                    $linkVal = if ($null -ne $lNode) { [System.Net.WebUtility]::HtmlDecode([string]$lNode.InnerText).Trim() } else { "" }
+                    $guidVal = if ($null -ne $gNode) { [System.Net.WebUtility]::HtmlDecode([string]$gNode.InnerText).Trim() } else { "" }
+                    $announcementUrl = if (-not [string]::IsNullOrWhiteSpace($linkVal)) { $linkVal } elseif (-not [string]::IsNullOrWhiteSpace($guidVal)) { $guidVal } else { $grp.url }
+                    $itemGuid = if (-not [string]::IsNullOrWhiteSpace($guidVal)) { $guidVal } else { $announcementUrl }
+
+                    $timestampMs = [int64]0
+                    $pubDateIso = ""
+                    if ($null -ne $pNode -and -not [string]::IsNullOrWhiteSpace($pNode.InnerText)) {
+                        $dto = [DateTimeOffset]::MinValue
+                        if ([DateTimeOffset]::TryParse([string]$pNode.InnerText, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::None, [ref]$dto)) {
+                            $timestampMs = [int64](($dto.UtcDateTime - $epoch).TotalMilliseconds)
+                            $pubDateIso = $dto.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ss.fffZ")
+                        }
+                    }
+
+                    $linksList = New-Object 'System.Collections.Generic.List[object]'
+                    $seenUrls = New-Object 'System.Collections.Generic.HashSet[string]'
+                    $steamStoreUrl = $null
+                    $firstClaimUrl = $null
+
+                    $anchorMatches = [regex]::Matches($decodedDesc, '<a\\b[^>]*?href\\s*=\\s*["'']([^"'']+)["''][^>]*>([\\s\\S]*?)<\\/a>', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+                    foreach ($am in $anchorMatches) {
+                        $unwrapped = Unwrap-SteamGroupUrl $am.Groups[1].Value
+                        if ([string]::IsNullOrWhiteSpace($unwrapped) -or $seenUrls.Contains($unwrapped)) { continue }
+                        $uHost = ""
+                        try { $uHost = (New-Object System.Uri($unwrapped)).Host.ToLowerInvariant() } catch { continue }
+
+                        $rawLabel = [regex]::Replace($am.Groups[2].Value, '<[^>]+>', ' ')
+                        $rawLabel = [regex]::Replace([System.Net.WebUtility]::HtmlDecode($rawLabel), '\\s+', ' ').Trim()
+                        $isSteam = ($uHost -eq "store.steampowered.com" -or $uHost.EndsWith(".steampowered.com"))
+
+                        if ($isSteam -and $null -eq $steamStoreUrl) {
+                            $steamStoreUrl = $unwrapped
+                        } elseif (-not $isSteam -and $null -eq $firstClaimUrl) {
+                            $firstClaimUrl = $unwrapped
+                        }
+                        [void]$seenUrls.Add($unwrapped)
+
+                        $lbl = $rawLabel
+                        if ([string]::IsNullOrWhiteSpace($lbl) -or $lbl -match '^https?://' -or $lbl -match '^link$') {
+                            $lbl = if ($isSteam) { "Steam Store" } else { [regex]::Replace($uHost, '^www\\.', '') }
+                        } elseif ($isSteam -and $lbl -match 'steam\\s*store') {
+                            $lbl = "Steam Store"
+                        }
+                        if ($lbl.Length -gt 40) { $lbl = $lbl.Substring(0, 40) }
+
+                        if ($linksList.Count -lt 4) {
+                            $linksList.Add(@{
+                                label = $lbl
+                                url   = $unwrapped
+                                kind  = $(if ($isSteam) { "steam" } else { "claim" })
+                            })
+                        }
+                    }
+
+                    if (-not [string]::IsNullOrWhiteSpace($announcementUrl) -and -not $seenUrls.Contains($announcementUrl) -and $linksList.Count -lt 4) {
+                        $linksList.Add(@{
+                            label = "Оголошення Steam"
+                            url   = $announcementUrl
+                            kind  = "announcement"
+                        })
+                    }
+
+                    $plainText = [regex]::Replace($decodedDesc, '<br\\s*/?>', ' ', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+                    $plainText = [regex]::Replace($plainText, '<[^>]+>', ' ')
+                    $plainText = [regex]::Replace($plainText, '\\[[^\\]]+\\]', '')
+                    $plainText = [regex]::Replace($plainText, '\\s+', ' ').Trim()
+                    if ($plainText.Length -gt 165) {
+                        $plainText = $plainText.Substring(0, 162).TrimEnd() + "..."
+                    }
+
+                    $primaryUrl = if ($null -ne $steamStoreUrl) { $steamStoreUrl } elseif ($null -ne $firstClaimUrl) { $firstClaimUrl } else { $announcementUrl }
+
+                    $allItems.Add(@{
+                        id              = "$($grp.slug):$itemGuid"
+                        groupSlug       = $grp.slug
+                        groupName       = $grp.name
+                        groupUrl        = $grp.url
+                        title           = $title
+                        summary         = $plainText
+                        pubDate         = $pubDateIso
+                        timestampMs     = $timestampMs
+                        announcementUrl = $announcementUrl
+                        steamStoreUrl   = $steamStoreUrl
+                        primaryUrl      = $primaryUrl
+                        links           = @($linksList.ToArray())
+                    })
+                    $count++
+                }
+            }
+        } catch {
+        } finally {
+            $wc.Dispose()
+        }
+
+        $groupStatuses.Add(@{
+            slug = $grp.slug
+            name = $grp.name
+            url  = $grp.url
+            ok   = $groupOk
+        })
+    }
+
+    $sortedItems = @($allItems.ToArray() | Sort-Object -Property { $_.timestampMs } -Descending | Select-Object -First 16)
+    $result = @{
+        items     = $sortedItems
+        fetchedAt = $nowUtc.ToString("yyyy-MM-ddTHH:mm:ss.fffZ")
+        groups    = @($groupStatuses.ToArray())
+    }
+
+    if ($groupStatuses | Where-Object { $_.ok }) {
+        $script:SteamFreeCache = $result
+        $script:SteamFreeCacheAt = $nowUtc
+    }
+    return $result
+}
 
 function Get-ProportionalBounds {
     $wa = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
@@ -1794,6 +1982,16 @@ function Handle-HttpContext($context) {
                     $detail = $_.Exception.Message
                     Send-JsonResponse $response 502 @{ updated = $false; error = "Помилка завантаження оновлення з GitHub: $detail" }
                 }
+            }
+        }
+        elseif ($rawPath -eq "/api/steam/free-games" -and $request.HttpMethod -eq "GET") {
+            try {
+                $qForce = $request.QueryString["force"]
+                $forceFetch = ($qForce -eq "1" -or $qForce -eq "true")
+                $steamData = Get-SteamFreeGamesData $forceFetch
+                Send-JsonResponse $response 200 $steamData
+            } catch {
+                Send-JsonResponse $response 502 @{ error = "Не вдалося завантажити роздачі зі спільнот Steam." }
             }
         }
         else {

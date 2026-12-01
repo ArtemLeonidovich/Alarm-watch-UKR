@@ -162,7 +162,7 @@ export function GeminiVoiceAssistantBar({
           captureSessionRef.current = null;
           setIsListening(false);
           setAudioLevel(0);
-          setErrorMsg('Голосової команди не виявлено. Натисніть «Голос Gemini» та говоріть одразу.');
+          setErrorMsg('Голосової команди не виявлено. Натисніть кнопку Gemini та говоріть одразу.');
         },
         onError: (msg) => {
           captureSessionRef.current = null;
@@ -248,7 +248,30 @@ export function GeminiVoiceAssistantBar({
     >
       <div className="flex items-center justify-between gap-3">
         <div className="flex items-center gap-2 min-w-0">
-          <Mic className="w-4 h-4 text-[#66c0f4] shrink-0" />
+          <svg
+            viewBox="0 0 24 24"
+            className="w-4 h-4 shrink-0"
+            aria-hidden="true"
+          >
+            <defs>
+              <linearGradient
+                id="gemini-bar-sparkle"
+                x1="2"
+                y1="2"
+                x2="22"
+                y2="22"
+                gradientUnits="userSpaceOnUse"
+              >
+                <stop offset="0%" stopColor="#9B72CB" />
+                <stop offset="50%" stopColor="#4285F4" />
+                <stop offset="100%" stopColor="#66C0F4" />
+              </linearGradient>
+            </defs>
+            <path
+              d="M12 2C12.45 7.35 16.65 11.55 22 12C16.65 12.45 12.45 16.65 12 22C11.55 16.65 7.35 12.45 2 12C7.35 11.55 11.55 7.35 12 2Z"
+              fill="url(#gemini-bar-sparkle)"
+            />
+          </svg>
           <span className="font-display text-sm font-semibold text-white truncate">
             Голосовий помічник Gemini
           </span>
